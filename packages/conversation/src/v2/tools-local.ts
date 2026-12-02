@@ -79,7 +79,15 @@ function collectSearchFiles(root: string, startDir: string, maxFiles = 500): str
   return files.sort();
 }
 
-export function createLocalWorkspaceTools(gitService: GitService): ToolDefinition[] {
+export interface LocalWorkspaceToolsOptions {
+  /** Optional callback fired when a shell command matching lint/typecheck/test/build exits 0. */
+  onVerificationCommandPassed?: (command: string) => Promise<void> | void;
+}
+
+export function createLocalWorkspaceTools(
+  gitService: GitService,
+  options: LocalWorkspaceToolsOptions = {},
+): ToolDefinition[] {
   const listDirTool: ToolDefinition = {
     name: 'list_dir',
     description:
@@ -433,6 +441,9 @@ export function createLocalWorkspaceTools(gitService: GitService): ToolDefinitio
 
       if (result.exitCode === 0 && /\bgit\b.*\binit\b/i.test(command)) {
         await gitService.ensureLocalExclude('.taskforge/').catch(() => {});
+      }
+      if (result.exitCode === 0 && /\b(?:test|lint|typecheck|build|vitest|jest|tsc|eslint)\b/i.test(command)) {
+        await options.onVerificationCommandPassed?.(command);
       }
       await ctx.onRepoStateChanged?.();
 

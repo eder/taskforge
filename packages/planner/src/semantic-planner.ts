@@ -187,10 +187,31 @@ export function summarizePlannerFailure(errors: string[]): string | undefined {
  *    non-wildcard `forbiddenChanges` let `forbiddenChanges` win when other
  *    writable entries remain.
  */
+/**
+ * Expands directory-level single-star globs (`packages/foo/*`, `packages/foo/`) to recursive
+ * `packages/foo/**` so agents modifying nested files (`packages/foo/src/bar.ts`) are never
+ * falsely rejected by the scope gate. Preserves root `*`, `**`, extension globs (`src/*.ts`),
+ * and exact file paths.
+ */
+export function normalizeScopeGlobEntry(entry: string): string {
+  const trimmed = entry.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!trimmed || trimmed === '*' || trimmed === '**') return trimmed;
+  if (trimmed.endsWith('/**')) return trimmed;
+  if (trimmed.endsWith('/*')) {
+    return `${trimmed.slice(0, -1)}**`;
+  }
+  return trimmed;
+}
+
 export function normalizeRawPlanScopes(raw: RawPlanOutput | undefined): void {
   if (!raw || !Array.isArray(raw.tasks)) return;
   for (const task of raw.tasks) {
     if (!task || typeof task !== 'object') continue;
+    if (Array.isArray(task.allowedScope) && task.allowedScope.length > 0) {
+      task.allowedScope = task.allowedScope.map((entry) =>
+        typeof entry === 'string' ? normalizeScopeGlobEntry(entry) : entry,
+      );
+    }
     const allowed = Array.isArray(task.allowedScope) ? task.allowedScope : [];
     const forbidden = Array.isArray(task.forbiddenChanges) ? task.forbiddenChanges : [];
     if (allowed.length === 0 || forbidden.length === 0) continue;

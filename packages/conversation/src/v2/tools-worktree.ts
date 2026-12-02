@@ -46,6 +46,8 @@ export interface WorktreeToolsDeps {
   buildOrchestrator: (configOverride?: TaskForgeConfig) => RunOrchestrator;
   healthMonitor?: SessionHealthMonitor;
   smartTelemetry?: AgentTelemetryProvider;
+  /** Returns true if the current HEAD commit already passed baseline checks in this session (skips duplicate preflight). */
+  isHeadVerified?: (headCommit: string) => boolean;
 }
 
 const PROJECT_MANIFESTS = [
@@ -90,10 +92,30 @@ function normalizeAgentId(raw: unknown): string | undefined {
   return normalizeAgentAlias(cleaned) ?? cleaned;
 }
 
+export function normalizeWorktreeScopeGlob(entry: string, repoRoot?: string): string {
+  const trimmed = entry.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!trimmed || trimmed === '*' || trimmed === '**') return trimmed;
+  if (trimmed.endsWith('/**')) return trimmed;
+  if (trimmed.endsWith('/*')) return `${trimmed.slice(0, -1)}**`;
+  if (trimmed.endsWith('/')) return `${trimmed}**`;
+  if (!trimmed.includes('*') && repoRoot) {
+    try {
+      const candidate = path.resolve(repoRoot, trimmed);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        return `${trimmed}/**`;
+      }
+    } catch {
+      // ignore fs errors
+    }
+  }
+  return trimmed;
+}
+
 function buildGraphFromToolTasks(
   goalId: string,
   rawTasks: unknown[],
   defaults: {
+    repoRoot?: string;
     executorAgent?: string;
     reviewerAgent?: string;
     readyAgentIds?: readonly string[];
@@ -119,7 +141,9 @@ function buildGraphFromToolTasks(
 
     const type = mapTaskType(rec.type);
     const scope = Array.isArray(rec.scope)
-      ? rec.scope.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      ? rec.scope
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          .map((s) => normalizeWorktreeScopeGlob(s, defaults.repoRoot))
       : ['**'];
 
     const difficultyAssessment = classifyTaskDifficulty({
@@ -475,6 +499,7 @@ export function createWorktreeAndDeliveryTools(deps: WorktreeToolsDeps): ToolDef
       const preplannedGraph =
         rawTasksArray.length > 0
           ? buildGraphFromToolTasks(goalId, rawTasksArray, {
+              repoRoot: deps.repoRoot,
               executorAgent,
               reviewerAgent,
               readyAgentIds,
@@ -555,6 +580,18 @@ export function createWorktreeAndDeliveryTools(deps: WorktreeToolsDeps): ToolDef
         };
       }
 
+      const headCommit = repoStatus?.headCommit;
+      const skipPreflight = Boolean(
+        headCommit &&
+        headCommit !== 'EMPTY_TREE' &&
+        deps.isHeadVerified?.(headCommit),
+      );
+      if (skipPreflight) {
+        ctx.onProgress?.(
+          `⚡ Skipping duplicate preflight (HEAD ${headCommit!.slice(0, 7)} already verified in this session).`,
+        );
+      }
+
       const activeWorkers = new Map<string, string>();
       const parallelCap = runConfig.execution.maxParallelTasks;
       ctx.onProgress?.(
@@ -565,6 +602,7 @@ export function createWorktreeAndDeliveryTools(deps: WorktreeToolsDeps): ToolDef
         runId,
         preplannedGraph,
         fakeFallback: args.fakeFallback === true,
+        skipPreflight,
         abortSignal: ctx.abortSignal,
         onProgress: (msg) => {
           const assignMatch = /^\[([^\]]+)\]\s+Assigned to ([^:]+):/.exec(msg);
