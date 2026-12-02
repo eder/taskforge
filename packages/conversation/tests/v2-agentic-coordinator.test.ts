@@ -19,7 +19,11 @@ import {
   belongsToWorkspace,
   buildV2FooterPanel,
   completeSlashCommand,
+  createSmartTelemetryProvider,
   formatV2ProgressLine,
+  getGlobalRecentAgentUsage,
+  normalizeWorktreeScopeGlob,
+  recordGlobalAgentUsage,
   redactSecrets,
   resolveSafeWorkspacePath,
   writeHandoffSnapshot,
@@ -1731,5 +1735,121 @@ describe('TaskForge v2 — End-to-End AgenticShell (Non-Git Read-Only Multi-Agen
     const agentsCard = plain(await shell.handleInput('/agents'));
     expect(agentsCard).toContain('Smart Agent Router');
     expect(agentsCard).toContain('high load');
+  });
+
+  it('normalizes directory globs (/* -> /**), mirrors 4h usage across repos in global DB, renders live parallel worker ticker, and parses OpenAI SSE streams', async () => {
+    // 1. Directory glob normalization prevents false scope-gate rejections on nested files
+    fs.mkdirSync(path.join(dir, 'packages', 'interview-engine'), { recursive: true });
+    expect(normalizeWorktreeScopeGlob('packages/interview-engine/*', dir)).toBe('packages/interview-engine/**');
+    expect(normalizeWorktreeScopeGlob('packages/interview-engine/', dir)).toBe('packages/interview-engine/**');
+    expect(normalizeWorktreeScopeGlob('packages/interview-engine', dir)).toBe('packages/interview-engine/**');
+    expect(normalizeWorktreeScopeGlob('src/*.ts', dir)).toBe('src/*.ts');
+    expect(normalizeWorktreeScopeGlob('src/index.ts', dir)).toBe('src/index.ts');
+    expect(normalizeWorktreeScopeGlob('**', dir)).toBe('**');
+
+    // 2. Global cross-project 4h usage mirroring (repo A writes -> repo B reads via SmartTelemetryProvider)
+    const globalDb = new TaskForgeDatabase(':memory:');
+    const repoBDb = new TaskForgeDatabase(':memory:');
+    try {
+      recordGlobalAgentUsage(globalDb, {
+        agentId: 'codex',
+        repoRoot: '/tmp/repo-a',
+        source: 'worktree',
+        inputTokens: 1_800_000,
+        cachedInputTokens: 200_000,
+        outputTokens: 20_000,
+        totalTokens: 1_820_000,
+        durationMs: 90_000,
+      });
+      const globalLoads = getGlobalRecentAgentUsage(globalDb);
+      expect(globalLoads.get('codex')?.totalTokens).toBe(1_820_000);
+      expect(globalLoads.get('codex')?.effectiveTokens).toBe(1_640_000);
+
+      const repoBTelemetry = createSmartTelemetryProvider(
+        () => repoBDb,
+        undefined,
+        4 * 3_600_000,
+        () => globalDb,
+      );
+      expect(repoBTelemetry.getRecentLoads().get('codex')?.effectiveTokens).toBe(1_640_000);
+    } finally {
+      globalDb.close();
+      repoBDb.close();
+    }
+
+    // 3. Live parallel worker ticker renders multi-worker rows right above prompt
+    const tickerPanel = buildV2FooterPanel({
+      cols: 100,
+      snapshot: {
+        branch: 'main',
+        model: 'gpt-5.4-nano',
+        autoApprove: true,
+        awaitingApproval: false,
+        totalTokens: 0,
+        cacheHitPct: 0,
+        apiSeverity: 'ok',
+        workerSeverity: 'ok',
+        workerDispatches: 0,
+      },
+      busy: {
+        startedAt: Date.now() - 12_000,
+        frameIndex: 2,
+        activity: 'working',
+        maxParallel: 4,
+        activeWorkers: [
+          { id: 'T1', agentName: 'Codex CLI', label: 'Implement engine', startedAt: Date.now() - 10_000 },
+          { id: 'T2', agentName: 'Google Antigravity', label: 'Verify docs', startedAt: Date.now() - 8_000 },
+        ],
+      },
+    });
+    expect(tickerPanel.length).toBe(4); // divider + header + 2 worker rows
+    expect(plain(tickerPanel[1])).toContain('2/4 active');
+    expect(plain(tickerPanel[2])).toContain('T1 [Codex CLI]: Implement engine');
+    expect(plain(tickerPanel[3])).toContain('T2 [Google Antigravity]: Verify docs');
+
+    // 4. OpenAI SSE streaming parses deltas, streamed tool_calls, and cached_tokens usage
+    const streamedChunks: string[] = [];
+    let sentBody: Record<string, unknown> | undefined;
+    const sseText = [
+      'data: {"choices":[{"delta":{"content":"Olá "}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"mundo!"}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_sse_1","function":{"name":"read_file","arguments":"{\\"path\\":"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"a.txt\\"}"}}]}}]}\n\n',
+      'data: {"choices":[],"usage":{"prompt_tokens":3000,"completion_tokens":40,"total_tokens":3040,"prompt_tokens_details":{"cached_tokens":2400}}}\n\n',
+      'data: [DONE]\n\n',
+    ].join('');
+
+    const sseClient = new OpenAICoordinatorClient({
+      apiKey: 'test-key',
+      model: 'gpt-5.4-nano',
+      baseUrl: 'https://api.openai.com/v1',
+      fetchFn: (async (_u, init) => {
+        sentBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(sseText));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }) as typeof fetch,
+    });
+
+    const sseRes = await sseClient.generateTurn({
+      systemPrompt: 'STATIC',
+      messages: [{ role: 'user', text: 'oi' }],
+      tools: [],
+      onTextDelta: (d) => streamedChunks.push(d),
+    });
+    expect(sentBody?.stream).toBe(true);
+    expect(sentBody?.stream_options).toEqual({ include_usage: true });
+    expect(streamedChunks).toEqual(['Olá ', 'mundo!']);
+    expect(sseRes.text).toBe('Olá mundo!');
+    expect(sseRes.toolCalls).toEqual([{ id: 'call_sse_1', name: 'read_file', args: { path: 'a.txt' } }]);
+    expect(sseRes.usage?.cachedInputTokens).toBe(2400);
   });
 });

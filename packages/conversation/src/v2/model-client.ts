@@ -451,7 +451,119 @@ export class OpenAICoordinatorClient implements CoordinatorModelClient {
       body.tools = toOpenAITools(request.tools);
       body.tool_choice = 'auto';
     }
+    if (request.onTextDelta) {
+      body.stream = true;
+      body.stream_options = { include_usage: true };
+    }
     return body;
+  }
+
+  private async parseSseResponse(
+    response: Response,
+    onTextDelta: (delta: string) => void,
+  ): Promise<ModelTurnResponse> {
+    const reader = response.body?.getReader();
+    if (!reader) {
+      throw new Error('OpenAI streaming response had no readable body.');
+    }
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const textParts: string[] = [];
+    const toolAcc = new Map<number, { id: string; name: string; args: string }>();
+    let usage: OpenAIChatPayload['usage'] | undefined;
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+      let chunk: {
+        choices?: Array<{
+          delta?: {
+            content?: string | null;
+            tool_calls?: Array<{
+              index?: number;
+              id?: string;
+              function?: { name?: string; arguments?: string };
+            }>;
+          };
+        }>;
+        usage?: OpenAIChatPayload['usage'];
+      };
+      try {
+        chunk = JSON.parse(payload);
+      } catch {
+        return;
+      }
+      if (chunk.usage) {
+        usage = chunk.usage;
+      }
+      const delta = chunk.choices?.[0]?.delta;
+      if (!delta) return;
+      if (typeof delta.content === 'string' && delta.content.length > 0) {
+        textParts.push(delta.content);
+        onTextDelta(delta.content);
+      }
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          const idx = typeof tc.index === 'number' ? tc.index : 0;
+          const prev = toolAcc.get(idx) ?? {
+            id: tc.id || `call-${randomUUID().slice(0, 8)}`,
+            name: '',
+            args: '',
+          };
+          if (tc.id) prev.id = tc.id;
+          if (tc.function?.name) prev.name += tc.function.name;
+          if (tc.function?.arguments) prev.args += tc.function.arguments;
+          toolAcc.set(idx, prev);
+        }
+      }
+    };
+
+    try {
+      let done = false;
+      while (!done) {
+        const next = await reader.read();
+        done = next.done;
+        if (next.value) {
+          buffer += decoder.decode(next.value, { stream: !done });
+          let nl = buffer.indexOf('\n');
+          while (nl !== -1) {
+            processLine(buffer.slice(0, nl));
+            buffer = buffer.slice(nl + 1);
+            nl = buffer.indexOf('\n');
+          }
+        }
+      }
+      if (buffer.trim()) {
+        processLine(buffer);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    const toolCalls: ToolCall[] = [...toolAcc.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .filter(([, tc]) => Boolean(tc.name))
+      .map(([, tc]) => ({
+        id: tc.id,
+        name: tc.name,
+        args: safeParseArgs(tc.args),
+      }));
+
+    return {
+      text: textParts.join('').trim(),
+      toolCalls,
+      providerLabel: `OpenAI (${this.model})`,
+      usage: usage
+        ? {
+            inputTokens: usage.prompt_tokens,
+            cachedInputTokens: usage.prompt_tokens_details?.cached_tokens,
+            outputTokens: usage.completion_tokens,
+            totalTokens: usage.total_tokens,
+          }
+        : undefined,
+    };
   }
 
   async generateTurn(request: ModelTurnRequest): Promise<ModelTurnResponse> {
@@ -486,6 +598,10 @@ export class OpenAICoordinatorClient implements CoordinatorModelClient {
       if (!response.ok) {
         const errText = await response.text().catch(() => '');
         throw new Error(`OpenAI API HTTP ${response.status}: ${errText.slice(0, 300)}`);
+      }
+      const contentType = response.headers.get('content-type') ?? '';
+      if (request.onTextDelta && contentType.includes('text/event-stream')) {
+        return await this.parseSseResponse(response, request.onTextDelta);
       }
       const data = (await response.json()) as OpenAIChatPayload;
       const msg = data.choices?.[0]?.message;

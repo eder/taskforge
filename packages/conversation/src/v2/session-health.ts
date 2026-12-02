@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { AgentRole, TaskType } from '@taskforge/shared';
 import { CostRepository, type TaskForgeDatabase } from '@taskforge/persistence';
 import { PerformanceEngine } from '@taskforge/telemetry';
@@ -7,6 +8,110 @@ import type {
   AgentWindowLoad,
 } from '@taskforge/router';
 import type { CoordinatorSessionUsage } from './types.js';
+
+function ensureGlobalUsageTable(db: TaskForgeDatabase): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS global_agent_usage (
+      id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL,
+      repo_root TEXT NOT NULL,
+      source TEXT NOT NULL,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      total_tokens INTEGER NOT NULL DEFAULT 0,
+      effective_tokens INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_global_agent_usage_agent_time
+      ON global_agent_usage(agent_id, created_at);
+  `);
+}
+
+export function recordGlobalAgentUsage(
+  globalDb: TaskForgeDatabase,
+  entry: {
+    agentId: string;
+    repoRoot: string;
+    source: 'readonly' | 'worktree';
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    durationMs: number;
+  },
+): void {
+  try {
+    ensureGlobalUsageTable(globalDb);
+    const fresh = Math.max(0, entry.totalTokens - entry.cachedInputTokens);
+    const effective = fresh + Math.round(entry.cachedInputTokens * 0.1);
+    const nowIso = new Date().toISOString();
+    globalDb
+      .prepare(
+        `INSERT INTO global_agent_usage (
+          id, agent_id, repo_root, source, input_tokens, cached_input_tokens,
+          output_tokens, total_tokens, effective_tokens, duration_ms, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        `gau-${randomUUID().slice(0, 12)}`,
+        entry.agentId,
+        entry.repoRoot,
+        entry.source,
+        entry.inputTokens,
+        entry.cachedInputTokens,
+        entry.outputTokens,
+        entry.totalTokens,
+        effective,
+        entry.durationMs,
+        nowIso,
+      );
+    // Keep the global rolling table lean (retain 48h of recent samples).
+    const pruneBefore = new Date(Date.now() - 48 * 3_600_000).toISOString();
+    globalDb.prepare('DELETE FROM global_agent_usage WHERE created_at < ?').run(pruneBefore);
+  } catch {
+    // Best-effort global telemetry mirroring.
+  }
+}
+
+export function getGlobalRecentAgentUsage(
+  globalDb: TaskForgeDatabase,
+  windowMs = 4 * 3_600_000,
+): Map<string, AgentWindowLoad> {
+  const out = new Map<string, AgentWindowLoad>();
+  try {
+    ensureGlobalUsageTable(globalDb);
+    const cutoffIso = new Date(Date.now() - Math.max(60_000, windowMs)).toISOString();
+    const rows = globalDb
+      .prepare(
+        `SELECT
+          agent_id,
+          COUNT(*) as dispatches,
+          COALESCE(SUM(total_tokens), 0) as total_tokens,
+          COALESCE(SUM(effective_tokens), 0) as effective_tokens
+        FROM global_agent_usage
+        WHERE created_at >= ?
+        GROUP BY agent_id`,
+      )
+      .all(cutoffIso) as Array<{
+      agent_id: string;
+      dispatches: number;
+      total_tokens: number;
+      effective_tokens: number;
+    }>;
+    for (const r of rows) {
+      out.set(r.agent_id, {
+        dispatches: Number(r.dispatches) || 0,
+        totalTokens: Number(r.total_tokens) || 0,
+        effectiveTokens: Number(r.effective_tokens) || 0,
+      });
+    }
+  } catch {
+    // Ignore global DB errors.
+  }
+  return out;
+}
 
 export type HealthSeverity = 'ok' | 'warn' | 'high';
 
@@ -124,9 +229,32 @@ export class SessionHealthMonitor {
   private lastNotifiedApiTurn = 0;
   private lastNotifiedWorkerLevel: HealthSeverity = 'ok';
   private lastNotifiedWorkerDispatches = 0;
+  private readonly onWorkerSample?: (sample: {
+    agentId: string;
+    source: 'readonly' | 'worktree';
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    durationMs: number;
+  }) => void;
 
-  constructor(thresholds: Partial<SessionHealthThresholds> = {}) {
+  constructor(
+    thresholds: Partial<SessionHealthThresholds> = {},
+    options: {
+      onWorkerSample?: (sample: {
+        agentId: string;
+        source: 'readonly' | 'worktree';
+        inputTokens: number;
+        cachedInputTokens: number;
+        outputTokens: number;
+        totalTokens: number;
+        durationMs: number;
+      }) => void;
+    } = {},
+  ) {
     this.thresholds = { ...DEFAULT_SESSION_HEALTH_THRESHOLDS, ...thresholds };
+    this.onWorkerSample = options.onWorkerSample;
   }
 
   /** Resets API-side alert watermark (called after `/compact` or `/clear`). */
@@ -202,6 +330,16 @@ export class SessionHealthMonitor {
     prev.totalTokens += total;
     prev.durationMs += dur;
     this.agents.set(sample.agentId, prev);
+
+    this.onWorkerSample?.({
+      agentId: sample.agentId,
+      source: sample.source,
+      inputTokens: input,
+      cachedInputTokens: cached,
+      outputTokens: output,
+      totalTokens: total,
+      durationMs: dur,
+    });
 
     const heavyTokens = total >= this.thresholds.workerTaskWarnTokens;
     const heavyDuration = dur >= this.thresholds.workerTaskWarnDurationMs;
@@ -347,23 +485,48 @@ export class SessionHealthMonitor {
 }
 
 /**
- * Combines 4-hour persistent `cost_tracking` telemetry + live in-session worker usage
- * + historical `PerformanceEngine` stats into an `AgentTelemetryProvider` for the
- * Smart Agent Router (zero API cost).
+ * Combines 4-hour cross-project `global_agent_usage` (in `~/.taskforge/state.db`) +
+ * local repo `cost_tracking` telemetry + live in-session worker usage + historical
+ * `PerformanceEngine` stats into an `AgentTelemetryProvider` for the Smart Agent Router.
  */
 export function createSmartTelemetryProvider(
   getDb: () => TaskForgeDatabase,
   healthMonitor?: SessionHealthMonitor,
   windowMs = 4 * 3_600_000,
+  getGlobalDb?: () => TaskForgeDatabase | undefined,
 ): AgentTelemetryProvider & {
   getRecentLoads: () => Map<string, AgentWindowLoad>;
 } {
+  const mergeLoad = (loads: Map<string, AgentWindowLoad>, agentId: string, incoming: AgentWindowLoad) => {
+    const existing = loads.get(agentId);
+    if (!existing) {
+      loads.set(agentId, { ...incoming });
+    } else {
+      existing.dispatches = Math.max(existing.dispatches, incoming.dispatches);
+      existing.totalTokens = Math.max(existing.totalTokens, incoming.totalTokens);
+      existing.effectiveTokens = Math.max(existing.effectiveTokens, incoming.effectiveTokens);
+      if (incoming.totalCostUsd !== undefined) {
+        existing.totalCostUsd = Math.max(existing.totalCostUsd ?? 0, incoming.totalCostUsd);
+      }
+    }
+  };
+
   const getRecentLoads = (): Map<string, AgentWindowLoad> => {
     const loads = new Map<string, AgentWindowLoad>();
+
+    // 1. Cross-project global rolling usage (sums across all repos in ~/.taskforge/state.db)
+    const globalDb = getGlobalDb?.();
+    if (globalDb) {
+      for (const [agentId, row] of getGlobalRecentAgentUsage(globalDb, windowMs).entries()) {
+        mergeLoad(loads, agentId, row);
+      }
+    }
+
+    // 2. Local repo cost_tracking fallback/merge
     try {
       const costRepo = new CostRepository(getDb());
       for (const row of costRepo.getRecentUsageByAgent(windowMs)) {
-        loads.set(row.agentId, {
+        mergeLoad(loads, row.agentId, {
           dispatches: row.dispatches,
           totalTokens: row.totalTokens,
           effectiveTokens: row.effectiveTokens,
@@ -374,23 +537,16 @@ export function createSmartTelemetryProvider(
       // Best-effort DB lookup.
     }
 
+    // 3. Live in-session worker usage
     if (healthMonitor) {
       for (const agent of healthMonitor.getWorkerUsage().byAgent) {
         const fresh = Math.max(0, agent.totalTokens - agent.cachedInputTokens);
         const sessionEff = fresh + Math.round(agent.cachedInputTokens * 0.1);
-        const existing = loads.get(agent.agentId);
-        if (!existing) {
-          loads.set(agent.agentId, {
-            dispatches: agent.dispatches,
-            totalTokens: agent.totalTokens,
-            effectiveTokens: sessionEff,
-          });
-        } else {
-          // Avoid double-counting worktree runs already persisted in DB; take the higher observed load.
-          existing.dispatches = Math.max(existing.dispatches, agent.dispatches);
-          existing.totalTokens = Math.max(existing.totalTokens, agent.totalTokens);
-          existing.effectiveTokens = Math.max(existing.effectiveTokens, sessionEff);
-        }
+        mergeLoad(loads, agent.agentId, {
+          dispatches: agent.dispatches,
+          totalTokens: agent.totalTokens,
+          effectiveTokens: sessionEff,
+        });
       }
     }
     return loads;

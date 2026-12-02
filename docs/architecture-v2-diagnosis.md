@@ -246,6 +246,11 @@ flowchart TD
      - Classificador determinístico de dificuldade (`trivial | low | medium | high`) + tier automático de `effort` (`low | medium | high`, escalando para `high` em rework).
      - Pontuação multi-fator com custo zero de API combinando: afinidade (`AgentFitScorer`), alinhamento dificuldade × custo/qualidade do agente, telemetria histórica (`PerformanceEngine`: `firstPassRate`, `successRate`, latência média, `reworkRate`), pressão preventiva de cota/tokens nas últimas 4h (`CostRepository.getRecentUsageByAgent` + uso vivo da sessão) e distribuição de concorrência dentro da wave.
      - Integrado no `AgentSelector`, `dispatch_worktree_tasks`, `dispatch_readonly_agents` (com linha transparente `🧭 [T1] ...` explicando cada escolha) e exibido ao vivo no `/agents`.
+  8. **Runtime Polish & Global Cross-Project Quota (pós-PR #155):**
+     - **Normalização de globs de diretório (`/*` → `/**`)**: `normalizeScopeGlobEntry` (`packages/planner/src/semantic-planner.ts`) e `normalizeWorktreeScopeGlob` (`tools-worktree.ts`) expandem `packages/foo/*` e `packages/foo/` para `packages/foo/**`, eliminando falsas rejeições do scope gate em arquivos aninhados.
+     - **Skip de preflight duplicado**: `AgenticShell` memoriza o `headCommit` limpo já validado por testes na sessão e passa `skipPreflight: true` ao `RunOrchestrator`, evitando re-rodar o preflight inteiro no mesmo `HEAD`.
+     - **Telemetria global cross-project (4h)**: `global_agent_usage` em `~/.taskforge/state.db` espelha o uso de cada worker entre repositórios distintos para o `SmartAgentRouter` proteger a cota mesmo alternando entre projetos.
+     - **Live Parallel Worker Ticker + OpenAI SSE Streaming**: `V2TerminalUI` exibe os workers paralelos ativos com spinner e cronômetro individual no rodapé fixo, e `OpenAICoordinatorClient` usa `stream: true` + `stream_options: { include_usage: true }` em sessões interativas mantendo 100% do tracking de `cached_tokens`.
 
 ### 2026-12-01 — Dogfooding #1 no `/Users/edereduardo/projects/interviewer` (5 correções estruturais na v2)
 - **Live config reload + upgrade de DB pós-`git init`:** `.taskforge/config.yaml` agora é recarregado ao vivo em `AgenticShell.reloadProjectConfig()` (sem precisar reiniciar `tf`), e após `git init` o banco `:memory:` faz upgrade automático para `.taskforge/taskforge.db`.

@@ -53,6 +53,7 @@ export interface ToolExecutionContext {
   repoRoot: string;
   abortSignal?: AbortSignal;
   onProgress?: (line: string) => void;
+  onTextDelta?: (delta: string) => void;
   onRepoStateChanged?: () => Promise<void> | void;
 }
 
@@ -119,6 +120,8 @@ export interface ModelTurnRequest {
   cacheKey?: string;
   /** Optional per-turn reasoning effort override for OpenAI reasoning models (`gpt-5*`, `o3*`, `o4*`). */
   reasoningEffort?: ReasoningEffort;
+  /** Optional SSE text streaming callback (enables `stream: true` + `include_usage` on OpenAI). */
+  onTextDelta?: (delta: string) => void;
   abortSignal?: AbortSignal;
 }
 

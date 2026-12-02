@@ -484,6 +484,7 @@ export class CoordinatorAgent {
           messages: buildCompressedMessages(this.history),
           tools: Array.from(this.toolMap.values()),
           cacheKey: this.options.cacheKey,
+          onTextDelta: ctx.onTextDelta,
           abortSignal: ctx.abortSignal,
         });
       } catch (err) {

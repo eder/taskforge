@@ -3,7 +3,7 @@ import type { Readable, Writable } from 'node:stream';
 import { colors, theme } from '../theme.js';
 import { TerminalViewport } from '../terminal-viewport.js';
 import { SlashMenu, type SlashCommandItem } from '../slash-menu.js';
-import { SPINNER_FRAMES } from '../live-ticker.js';
+import { SPINNER_FRAMES, LiveTicker } from '../live-ticker.js';
 import {
   completeFileMentionAtCursor,
   listRepositoryFiles,
@@ -85,9 +85,17 @@ export function formatV2ProgressLine(rawLine: string): string {
   return `  ${colors.dim}${trimmed}${colors.reset}`;
 }
 
+export interface LiveWorkerEntry {
+  id: string;
+  agentName: string;
+  label: string;
+  startedAt: number;
+}
+
 /**
- * Builds the 2-line bottom footer panel rendered right above the persistent prompt
- * (subtle divider + live workspace/model/cache/health status bar OR live animated spinner).
+ * Builds the bottom footer panel rendered right above the persistent prompt
+ * (subtle divider + live workspace/model/cache/health status bar OR live animated
+ * spinner + parallel worker ticker rows while executing).
  */
 export function buildV2FooterPanel(options: {
   cols: number;
@@ -96,6 +104,8 @@ export function buildV2FooterPanel(options: {
     startedAt: number;
     frameIndex: number;
     activity: string;
+    activeWorkers?: readonly LiveWorkerEntry[];
+    maxParallel?: number;
   };
   fileHint?: string;
 }): string[] {
@@ -106,6 +116,36 @@ export function buildV2FooterPanel(options: {
     const spinner = SPINNER_FRAMES[options.busy.frameIndex % SPINNER_FRAMES.length];
     const secs = Math.max(0, Math.floor((Date.now() - options.busy.startedAt) / 1000));
     const elapsed = secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, '0')}s`;
+    const workers = options.busy.activeWorkers ?? [];
+
+    if (workers.length > 0) {
+      const counts = new Map<string, number>();
+      for (const w of workers) {
+        counts.set(w.agentName, (counts.get(w.agentName) ?? 0) + 1);
+      }
+      const breakdown = [...counts.entries()].map(([name, c]) => `${name} ×${c}`).join(', ');
+      const cap = options.busy.maxParallel && options.busy.maxParallel > 0
+        ? `${workers.length}/${options.busy.maxParallel}`
+        : `${workers.length}`;
+      const header =
+        `  ${colors.brand}⚡${colors.reset} ${colors.bold}${cap} active${colors.reset} ` +
+        `${colors.dim}· ${breakdown} · ${elapsed}${colors.reset}  ${colors.darkGray}(Ctrl+C cancel)${colors.reset}`;
+
+      const rows = workers.slice(0, 4).map((w, idx) => {
+        const wSpinner = SPINNER_FRAMES[(options.busy!.frameIndex + idx) % SPINNER_FRAMES.length];
+        const wSecs = Math.max(0, Math.floor((Date.now() - w.startedAt) / 1000));
+        const wElapsed = wSecs < 60 ? `${wSecs}s` : `${Math.floor(wSecs / 60)}m ${String(wSecs % 60).padStart(2, '0')}s`;
+        const agentColor = LiveTicker.getAgentColor(w.agentName);
+        const maxLabelLen = Math.max(16, width - 38);
+        const shortLabel = w.label.length > maxLabelLen ? `${w.label.slice(0, maxLabelLen - 3)}...` : w.label;
+        return `  ${colors.cyan}${wSpinner}${colors.reset} ${colors.bold}${w.id}${colors.reset} ${agentColor}[${w.agentName}]${colors.reset}: ${shortLabel} ${colors.dim}(${wElapsed})${colors.reset}`;
+      });
+      if (workers.length > 4) {
+        rows.push(`  ${colors.dim}… +${workers.length - 4} more worker(s) running concurrently${colors.reset}`);
+      }
+      return [divider, header, ...rows];
+    }
+
     const maxActLen = Math.max(20, width - 34);
     const cleanAct = options.busy.activity.replace(/\s+/g, ' ').trim();
     const shortAct = cleanAct.length > maxActLen ? `${cleanAct.slice(0, maxActLen - 3)}...` : cleanAct;
@@ -171,7 +211,14 @@ export function buildV2FooterPanel(options: {
 export class V2TerminalUI {
   public readonly viewport: TerminalViewport;
   public readonly slashMenu: SlashMenu;
-  private busyState?: { startedAt: number; frameIndex: number; activity: string };
+  private busyState?: {
+    startedAt: number;
+    frameIndex: number;
+    activity: string;
+    maxParallel?: number;
+    streamedChars: number;
+  };
+  private readonly activeWorkers = new Map<string, LiveWorkerEntry>();
   private spinnerTimer?: NodeJS.Timeout;
   private latestSnapshot: V2StatusSnapshot = {
     branch: 'no-git',
@@ -202,7 +249,64 @@ export class V2TerminalUI {
     return this.viewport.isInteractive;
   }
 
+  private trackWorkerProgress(rawLine: string): void {
+    const trimmed = rawLine.trim();
+    // Cap detection: `maxParallel=4` or `concurrency 4`
+    const capMatch = /(?:maxParallel=|concurrency\s+)(\d+)/i.exec(trimmed);
+    if (capMatch && this.busyState) {
+      this.busyState.maxParallel = Number(capMatch[1]) || undefined;
+    }
+
+    // Worktree task assigned: `[T1-1234] Assigned to Codex CLI: "Build engine"`
+    const wtAssign = /^\[([^\]]+)\]\s+Assigned to ([^:]+):\s*"?([^"]+)"?/.exec(trimmed);
+    if (wtAssign) {
+      const id = wtAssign[1];
+      const agentName = wtAssign[2].trim();
+      const label = wtAssign[3].replace(/\s*\(\d+\/\d+\s+active:.*$/, '').trim();
+      this.activeWorkers.set(id, { id, agentName, label, startedAt: Date.now() });
+      return;
+    }
+
+    // Worktree task completed/failed/blocked
+    const wtDone = /^\[([^\]]+)\]\s+(?:Agent .+ (?:completed|failed)|✗ Task is BLOCKED|✔ Integrated)/.exec(trimmed);
+    if (wtDone) {
+      this.activeWorkers.delete(wtDone[1]);
+      return;
+    }
+
+    // Read-only worker started: `▶ [1/4] Codex CLI: Analyze spec 1`
+    const roStart = /^▶\s+\[(\d+)\/\d+\]\s+([^:]+):\s*(.+)$/.exec(trimmed);
+    if (roStart) {
+      const id = `R${roStart[1]}`;
+      this.activeWorkers.set(id, {
+        id,
+        agentName: roStart[2].trim(),
+        label: roStart[3].trim(),
+        startedAt: Date.now(),
+      });
+      return;
+    }
+
+    // Read-only worker finished: `✔ [1/4] ...` or `✖ [1/4] ...`
+    const roDone = /^[✔✖]\s+\[(\d+)\/\d+\]/.exec(trimmed);
+    if (roDone) {
+      this.activeWorkers.delete(`R${roDone[1]}`);
+      return;
+    }
+
+    if (/^Run finished with status/i.test(trimmed)) {
+      this.activeWorkers.clear();
+    }
+  }
+
+  public onTextDelta(delta: string): void {
+    if (!this.busyState || !delta) return;
+    this.busyState.streamedChars += delta.length;
+    this.busyState.activity = `✦ Streaming response (${this.busyState.streamedChars} chars)...`;
+  }
+
   public writeProgress(line: string): void {
+    this.trackWorkerProgress(line);
     const formatted = formatV2ProgressLine(line);
     if (!formatted) return;
     if (this.busyState) {
@@ -226,10 +330,12 @@ export class V2TerminalUI {
   }
 
   public startSpinner(initialActivity = 'Thinking...'): void {
+    this.activeWorkers.clear();
     this.busyState = {
       startedAt: Date.now(),
       frameIndex: 0,
       activity: initialActivity,
+      streamedChars: 0,
     };
     if (!this.isInteractive) return;
     this.redrawFooter();
@@ -244,6 +350,7 @@ export class V2TerminalUI {
 
   public stopSpinner(): void {
     this.busyState = undefined;
+    this.activeWorkers.clear();
     if (this.spinnerTimer) {
       clearInterval(this.spinnerTimer);
       this.spinnerTimer = undefined;
@@ -277,7 +384,12 @@ export class V2TerminalUI {
     const panel = buildV2FooterPanel({
       cols: this.viewport.cols,
       snapshot: this.latestSnapshot,
-      busy: this.busyState,
+      busy: this.busyState
+        ? {
+            ...this.busyState,
+            activeWorkers: [...this.activeWorkers.values()],
+          }
+        : undefined,
       fileHint: this.fileHint,
     });
     this.viewport.renderInputLine(this.currentBuffer, this.currentCursor, '', panel);
