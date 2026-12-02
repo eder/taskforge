@@ -168,6 +168,8 @@ import {
   parseDirectGitIntent,
   formatWorkingTreeDiff,
   formatWorkingTreeStatus,
+  prepareDirectGitInit,
+  executeDirectGitInit,
   prepareDirectCommit,
   executeDirectCommit,
   prepareDirectPr,
@@ -1162,6 +1164,9 @@ export class InteractiveShell {
   }
 
   async handleInput(input: string, abortSignal?: AbortSignal): Promise<string> {
+    if (!this.inRepo) {
+      await this.refreshRepoStateIfInitialized();
+    }
     const text = input.trim();
     if (!text) {
       if (this.pendingDirectGitAction) {
@@ -1480,7 +1485,11 @@ export class InteractiveShell {
     const registeredIds = this.agentRegistry.list().map((a) => a.id);
     const directCmd = parseDirectRouteCommand(text, registeredIds);
     if (directCmd.kind === 'shell') {
-      return this.directRunner.runShellCommand(directCmd.command, abortSignal);
+      const output = await this.directRunner.runShellCommand(directCmd.command, abortSignal);
+      if (!this.inRepo) {
+        await this.refreshRepoStateIfInitialized();
+      }
+      return output;
     }
     if (directCmd.kind === 'switch_mode') {
       if (directCmd.mode === 'auto') {
@@ -1546,16 +1555,16 @@ export class InteractiveShell {
     }
 
     // Conversational Direct Mode Git & Undo actions ("desfaz", "mostra o diff",
-    // "faz commit disso", "abre um pr") work in both sticky direct mode and auto mode.
+    // "faz commit disso", "abre um pr", and explicit "git init" when not in a repo)
+    // work in both sticky direct mode and auto mode.
     if (
-      this.inRepo &&
       !text.startsWith('/') &&
       !this.currentGraph &&
       !this.focusedRun &&
       this.interactionGateway.getPendingRequests().length === 0
     ) {
       const gitIntent = parseDirectGitIntent(text);
-      if (gitIntent) {
+      if (gitIntent && (this.inRepo || gitIntent.kind === 'init')) {
         const handled = await this.handleDirectGitIntent(gitIntent);
         if (handled !== undefined) return handled;
       }
@@ -3013,13 +3022,27 @@ export class InteractiveShell {
           return CockpitPanels.interactionResolved(target, 'allow', 'task');
         }
 
+        // Without a repository there is nothing to isolate or deliver. Stop here, in words,
+        // before anything touches the folder: TaskForge does not create repositories.
+        // Always clear any pending plan so subsequent messages are not trapped in `revise_plan`.
+        if (!(await this.gitService.isGitRepo())) {
+          this.clearPendingPlan();
+          return this.notARepositoryMessage();
+        }
+
         if (!this.currentGraph) {
           return 'No pending plan for approval. Describe an engineering goal in natural language to get started.';
         }
 
-        // Without a repository there is nothing to isolate or deliver. Stop here, in words,
-        // before anything touches the folder: TaskForge does not create repositories.
-        if (!(await this.gitService.isGitRepo())) return this.notARepositoryMessage();
+        const repoStatus = await this.gitService.getStatus(this.repoRoot).catch(() => undefined);
+        if (repoStatus && repoStatus.headCommit === 'EMPTY_TREE' && !repoStatus.isClean) {
+          this.clearPendingPlan();
+          return [
+            `  ${colors.red}✖ This repository has no commits yet, but already contains files.${colors.reset}`,
+            `  ${colors.dim}TaskForge needs a base commit for isolated git worktrees and will not commit your files automatically.${colors.reset}`,
+            `  Review what should be tracked and make your first commit (e.g. type ${colors.cyan}faz commit disso${colors.reset} / ${colors.cyan}commit these changes${colors.reset}, or run ${colors.cyan}!git add <files> && git commit -m "chore: initial commit"${colors.reset}), then try again.`,
+          ].join('\n');
+        }
 
         const isFakeRequested = text.includes('--fake') || text.includes('fake');
         const currentExecutionIntent = mostRestrictiveIntent(
@@ -3133,6 +3156,7 @@ export class InteractiveShell {
           const trailing = [waveBanner, deliveryPrompt].filter(Boolean).join('\n\n');
           return trailing ? `${summary}\n\n${trailing}` : summary;
         } catch (err) {
+          this.currentGraph = undefined;
           this.conversationState = 'IDLE';
           return `${this.describeUnexpectedStop(runId, err)}\n${colors.dim}(Tip: type "yes --fake" to test with simulated agents if real agents are not configured with API keys)${colors.reset}`;
         }
@@ -3145,8 +3169,7 @@ export class InteractiveShell {
           this.interactionGateway.resolve(target.id, 'deny', intent.feedback, 'once');
           return CockpitPanels.interactionResolved(target, 'deny', 'once');
         }
-        this.currentGraph = undefined;
-        this.lastGoalDescription = undefined;
+        this.clearPendingPlan();
         return 'Plan discarded as requested.';
       }
 
@@ -4957,8 +4980,20 @@ export class InteractiveShell {
     ].join('\n');
   }
 
-  /** Handles conversational direct git/PR/undo intents (`desfaz`, `mostra o diff`, `faz commit`, `abre um pr`). */
+  /** Handles conversational direct git/PR/undo intents (`desfaz`, `mostra o diff`, `faz commit`, `abre um pr`, `git init`). */
   private async handleDirectGitIntent(gitIntent: DirectGitIntent): Promise<string | undefined> {
+    if (gitIntent.kind === 'init') {
+      if (this.inRepo || (await this.gitService.isGitRepo())) {
+        await this.refreshRepoStateIfInitialized();
+        return gitIntent.language === 'pt'
+          ? `${colors.green}✔${colors.reset} Este diretório (${colors.bold}${this.repoRoot}${colors.reset}) já é um repositório Git.`
+          : `${colors.green}✔${colors.reset} This directory (${colors.bold}${this.repoRoot}${colors.reset}) is already a Git repository.`;
+      }
+      const prep = prepareDirectGitInit(this.repoRoot, this.listChildGitRepos(), gitIntent.language);
+      this.pendingDirectGitAction = prep.pending;
+      return prep.formatted;
+    }
+
     if (gitIntent.kind === 'undo') {
       if (this.checkpointManager.getLatest()) {
         return this.handleDirectUndo(gitIntent.language);
@@ -5269,6 +5304,11 @@ export class InteractiveShell {
   }
 
   private async executePendingDirectGitAction(action: PendingDirectGitAction): Promise<string> {
+    if (action.kind === 'init') {
+      const output = await executeDirectGitInit(this.repoRoot, this.gitService, action.language);
+      await this.refreshRepoStateIfInitialized();
+      return output;
+    }
     if (action.kind === 'commit') {
       return executeDirectCommit(this.repoRoot, this.gitService, action.message, action.language);
     }
@@ -5310,6 +5350,13 @@ export class InteractiveShell {
     if (aiDecision === 'confirm') {
       this.pendingDirectGitAction = undefined;
       return this.executePendingDirectGitAction(pending);
+    }
+
+    // `git init` has no custom commit message / PR title; any other input cancels the
+    // confirmation prompt and falls through as a fresh user message.
+    if (pending.kind === 'init') {
+      this.pendingDirectGitAction = undefined;
+      return undefined;
     }
 
     // Otherwise treat non-command text as a custom commit message or PR title!
@@ -5525,9 +5572,20 @@ export class InteractiveShell {
         }
   }
 
-  /** Said when TaskForge is opened somewhere that is not a project: what is wrong and where to go. */
-  private notARepositoryMessage(): string {
-    const here = fs.existsSync(this.repoRoot)
+  /** Clears any pending plan state so follow-up inputs are never trapped in `revise_plan`. */
+  private clearPendingPlan(): void {
+    this.currentGraph = undefined;
+    this.activeGoal = undefined;
+    this.lastGoalDescription = undefined;
+    this.pendingPriorContext = undefined;
+    this.settledIntent = undefined;
+    this.activeRunId = undefined;
+    this.conversationState = 'IDLE';
+  }
+
+  /** Lists immediate child directories that are already Git repositories. */
+  private listChildGitRepos(): string[] {
+    return fs.existsSync(this.repoRoot)
       ? fs
           .readdirSync(this.repoRoot, { withFileTypes: true })
           .filter((e) => e.isDirectory() && !e.name.startsWith('.') && fs.existsSync(path.join(this.repoRoot, e.name, '.git')))
@@ -5535,12 +5593,32 @@ export class InteractiveShell {
           .sort()
           .slice(0, 12)
       : [];
+  }
+
+  /**
+   * Re-checks whether `repoRoot` has become a Git repository (for example after the
+   * user ran `!git init`, confirmed conversational `git init`, or initialized Git in
+   * another terminal) and activates repo-dependent features without requiring a restart.
+   */
+  private async refreshRepoStateIfInitialized(): Promise<boolean> {
+    if (this.inRepo) return true;
+    if (!insideGitRepo(this.repoRoot)) return false;
+    this.inRepo = true;
+    await this.gitService.ensureLocalExclude('.taskforge/').catch(() => {});
+    const status = await this.gitService.getStatus(this.repoRoot).catch(() => undefined);
+    this.viewport.updateContext(path.basename(this.repoRoot), status?.currentBranch || 'main');
+    return true;
+  }
+
+  /** Said when TaskForge is opened somewhere that is not a project: what is wrong and where to go. */
+  private notARepositoryMessage(): string {
+    const here = this.listChildGitRepos();
     return [
       `  ${colors.red}✖ ${this.repoRoot} is not a git repository.${colors.reset}`,
       `  ${colors.dim}TaskForge works in isolated git worktrees and delivers by merge, so it needs one, and it will not create or commit one for you.${colors.reset}`,
       here.length > 0
         ? `  Projects in this folder: ${colors.bold}${here.join(', ')}${colors.reset}. Open TaskForge inside one: ${colors.cyan}cd ${here[0]} && tf${colors.reset}`
-        : `  Open TaskForge inside your project (\`cd <project> && tf\`), or run \`git init\` there and make a first commit.`,
+        : `  Open TaskForge inside your project (\`cd <project> && tf\`), or run \`!git init\` here (or \`git init\` in another terminal) and make a first commit.`,
     ].join('\n');
   }
 

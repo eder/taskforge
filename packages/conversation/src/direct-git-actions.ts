@@ -4,6 +4,7 @@ import { colors } from './theme.js';
 import type { DirectSessionEntry } from './direct-agent-session.js';
 
 export type DirectGitIntent =
+  | { kind: 'init'; language: 'pt' | 'en' }
   | { kind: 'undo'; language: 'pt' | 'en' }
   | { kind: 'diff'; language: 'pt' | 'en' }
   | { kind: 'status'; language: 'pt' | 'en' }
@@ -11,6 +12,11 @@ export type DirectGitIntent =
   | { kind: 'pr'; title?: string; language: 'pt' | 'en' };
 
 export type PendingDirectGitAction =
+  | {
+      kind: 'init';
+      repoRoot: string;
+      language: 'pt' | 'en';
+    }
   | {
       kind: 'commit';
       files: string[];
@@ -31,7 +37,7 @@ export type PendingDirectGitAction =
     };
 
 const PT_GIT_CUE =
-  /\b(?:desfaz\w*|reverte\w*|mostr\w*|ver\b|mudou|alterad\w*|arquivos?|faz(?:er)?|fa[çc]a|commita\w*|abre|abrir|cria(?:r)?|quero|queria|gostaria|vamos|bora|mensagem|t[ií]tulo|[uú]ltim[ao])\b/i;
+  /\b(?:desfaz\w*|reverte\w*|mostr\w*|ver\b|mudou|alterad\w*|arquivos?|faz(?:er)?|fa[çc]a|commita\w*|abre|abrir|cria(?:r)?|quero|queria|gostaria|vamos|bora|mensagem|t[ií]tulo|[uú]ltim[ao]|voc[eê]|pode|rod[ae]\w*|inicializ\w*|inici\w*|comm?ando|nesse|neste|nessa|nesta|aqui|projeto|reposit[óo]rio)\b/i;
 
 const ENGINEERING_TASK_GUARD =
   /\b(?:implement\w*|refactor\w*|refator\w*|corrig\w*|fix\b|bug\b|erro\b|fun[çc][aã]o|function|class\b|classe\b|endpoint|teste?s?\b|tests?\b)\b|\.(?:ts|tsx|js|jsx|py|go|rs|swift|java|md|json|yaml|yml)\b/i;
@@ -91,11 +97,28 @@ export function parseDirectGitIntent(rawText: string): DirectGitIntent | undefin
 
   const strippedIntentText = text
     .replace(
-      /^(?:(?:por\s+favor|please)\s*,?\s*)?(?:(?:eu\s+)?(?:quero|queria|gostaria\s+de|preciso|vou)|vamos|bora|i(?:'d|\s+would)?\s+(?:want|like)\s+to|let'?s|can\s+you|could\s+you|please)\s+/i,
+      /^(?:(?:por\s+favor|please)\s*,?\s*)?(?:(?:(?:voc[eê]|vc)\s+)?pode|(?:eu\s+)?(?:quero|queria|gostaria\s+de|preciso|vou)|vamos|bora|i(?:'d|\s+would)?\s+(?:want|like)\s+to|let'?s|can\s+you|could\s+you|would\s+you|please)\s+/i,
       '',
     )
     .replace(/[.!?]+$/, '')
     .trim();
+
+  // 3b. Explicit request to initialize a Git repository (`git init`)
+  const normalizedForInit = strippedIntentText
+    .replace(/["'“”`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const initCommandMatch =
+    /^(?:(?:rod[ae](?:r)?|execut[ae](?:r)?|faz(?:er)?|fa[çc]a|d[aá]|run|execute|do)\s+(?:o\s+|um\s+|the\s+)?(?:(?:comm?ando|command|cmd)\s+)?)?git\s+init(?:\s+(?:aqui|nesse\s+projeto|neste\s+projeto|no\s+projeto|nessa\s+pasta|nesta\s+pasta|na\s+pasta|nesse\s+diret[óo]rio|neste\s+diret[óo]rio|here|in\s+this\s+(?:project|folder|dir|directory|repo|repository)|now|agora|por\s+favor|please))*$/i.test(
+      normalizedForInit,
+    );
+  const initNaturalMatch =
+    /^(?:inicializ[ae](?:r)?|inici[ae](?:r)?|cri[ae](?:r)?|initialize|init|create|setup|set\s+up)\s+(?:(?:o|um|a|the|a\s+new)\s+)?(?:(?:reposit[óo]rio|repo|repository)\s+git|git(?:\s+(?:reposit[óo]rio|repo|repository))?)(?:\s+(?:aqui|nesse\s+projeto|neste\s+projeto|no\s+projeto|nessa\s+pasta|nesta\s+pasta|na\s+pasta|nesse\s+diret[óo]rio|neste\s+diret[óo]rio|here|in\s+this\s+(?:project|folder|dir|directory)|now|agora|por\s+favor|please))*$/i.test(
+      normalizedForInit,
+    );
+  if (initCommandMatch || initNaturalMatch) {
+    return { kind: 'init', language };
+  }
 
   // 4. Open Pull Request (also handles combined "commita e abre pr" / "commit and open pr" — checked before commit)
   const prMatch =
@@ -403,5 +426,86 @@ export async function executeDirectPr(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return `${colors.red}✖ Pull Request creation failed:${colors.reset} ${msg}`;
+  }
+}
+
+export function prepareDirectGitInit(
+  repoRoot: string,
+  childGitRepos: string[],
+  language: 'pt' | 'en',
+): { formatted: string; pending?: PendingDirectGitAction } {
+  if (childGitRepos.length > 0) {
+    const list = childGitRepos.join(', ');
+    return {
+      formatted:
+        language === 'pt'
+          ? [
+              `  ${colors.red}✖ Esta pasta contém repositórios Git existentes (${colors.bold}${list}${colors.reset}${colors.red}).${colors.reset}`,
+              `  ${colors.dim}O TaskForge não inicializa um repositório Git acima de outros projetos para evitar versionar tudo junto.${colors.reset}`,
+              `  Abra o TaskForge dentro de um deles: ${colors.cyan}cd ${childGitRepos[0]} && tf${colors.reset}`,
+            ].join('\n')
+          : [
+              `  ${colors.red}✖ This folder contains existing Git repositories (${colors.bold}${list}${colors.reset}${colors.red}).${colors.reset}`,
+              `  ${colors.dim}TaskForge will not initialize a Git repository above other projects to avoid versioning them together.${colors.reset}`,
+              `  Open TaskForge inside one: ${colors.cyan}cd ${childGitRepos[0]} && tf${colors.reset}`,
+            ].join('\n'),
+    };
+  }
+
+  const header =
+    language === 'pt'
+      ? `${colors.brand}✦ ${colors.bold}Confirmar inicialização de repositório Git${colors.reset}`
+      : `${colors.brand}✦ ${colors.bold}Confirm Git repository initialization${colors.reset}`;
+  const note =
+    language === 'pt'
+      ? `Apenas cria o repositório Git (\`git init\`); nenhum arquivo será commitado automaticamente.`
+      : `Only initializes the Git repository (\`git init\`); no files will be committed automatically.`;
+  const hint =
+    language === 'pt'
+      ? `↵ Enter / sim: executar agora   ·   /back para cancelar`
+      : `↵ Enter / yes: proceed now   ·   /back to cancel`;
+
+  return {
+    formatted: [
+      header,
+      `  ${colors.dim}Directory:${colors.reset} ${colors.bold}${repoRoot}${colors.reset}`,
+      `  ${colors.dim}Command:${colors.reset}   ${colors.cyan}git init${colors.reset}`,
+      `  ${colors.dim}${note}${colors.reset}`,
+      `  ${colors.dim}${hint}${colors.reset}`,
+    ].join('\n'),
+    pending: {
+      kind: 'init',
+      repoRoot,
+      language,
+    },
+  };
+}
+
+export async function executeDirectGitInit(
+  repoRoot: string,
+  git: GitService,
+  language: 'pt' | 'en',
+): Promise<string> {
+  try {
+    await git.exec(['init'], repoRoot);
+    await git.ensureLocalExclude('.taskforge/');
+    const files = await listDirtyFiles(repoRoot, git);
+    if (files.length > 0) {
+      return language === 'pt'
+        ? [
+            `${colors.green}✔${colors.reset} Repositório Git inicializado em ${colors.bold}${repoRoot}${colors.reset}.`,
+            `  ${colors.dim}ℹ Esta pasta já tem ${files.length} arquivo(s) e ainda não possui commits. Revise o que deve entrar no Git (cuidado com .env/segredos) e faça o primeiro commit (ex.: "faz commit disso" ou \`!git add <arquivos> && git commit -m "chore: initial commit"\`).${colors.reset}`,
+          ].join('\n')
+        : [
+            `${colors.green}✔${colors.reset} Git repository initialized in ${colors.bold}${repoRoot}${colors.reset}.`,
+            `  ${colors.dim}ℹ This folder already has ${files.length} file(s) and no commits yet. Review what should be tracked (watch out for .env/secrets) and make your first commit (e.g. "commit these changes" or \`!git add <files> && git commit -m "chore: initial commit"\`).${colors.reset}`,
+          ].join('\n');
+    }
+    return language === 'pt'
+      ? `${colors.green}✔${colors.reset} Repositório Git inicializado em ${colors.bold}${repoRoot}${colors.reset}. Pronto para usar com o TaskForge.`
+      : `${colors.green}✔${colors.reset} Git repository initialized in ${colors.bold}${repoRoot}${colors.reset}. Ready to use with TaskForge.`;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return `${colors.red}✖ git init failed:${colors.reset} ${msg}`;
   }
 }
