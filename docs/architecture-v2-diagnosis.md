@@ -242,6 +242,10 @@ flowchart TD
   6. **Modern Interactive Terminal UI na v2 (`terminal-ui.ts`):**
      - `AgenticShell.start()` agora usa o `V2TerminalUI` sobre `TerminalViewport` + `SlashMenu` + `file-mention-completer` em terminais interativos (alinhado ao padrão visual de Claude Code / Codex / Antigravity): viewport fixo no rodapé com scrollback superior, dropdown visual de `/` com navegação `↑/↓/Tab/Enter/Esc`, autocomplete `#file`, bracketed paste em pílulas compactas, `Shift+Enter` multiline, status bar ao vivo (branch, modelo, effort, auto, tokens, `% cache`, alerta de sessão longa) e spinner animado com cronômetro durante execução.
      - Banner com `theme.agentPill` colorido por agente, cards `theme.box` para aprovação / `/help` / `/agents` / `/cost`, progresso colorido (`formatV2ProgressLine`) e respostas formatadas com `theme.renderMarkdown`.
+  7. **Smart Agent Router (`packages/router/src/smart-agent-router.ts`):**
+     - Classificador determinístico de dificuldade (`trivial | low | medium | high`) + tier automático de `effort` (`low | medium | high`, escalando para `high` em rework).
+     - Pontuação multi-fator com custo zero de API combinando: afinidade (`AgentFitScorer`), alinhamento dificuldade × custo/qualidade do agente, telemetria histórica (`PerformanceEngine`: `firstPassRate`, `successRate`, latência média, `reworkRate`), pressão preventiva de cota/tokens nas últimas 4h (`CostRepository.getRecentUsageByAgent` + uso vivo da sessão) e distribuição de concorrência dentro da wave.
+     - Integrado no `AgentSelector`, `dispatch_worktree_tasks`, `dispatch_readonly_agents` (com linha transparente `🧭 [T1] ...` explicando cada escolha) e exibido ao vivo no `/agents`.
 
 ### 2026-12-01 — Dogfooding #1 no `/Users/edereduardo/projects/interviewer` (5 correções estruturais na v2)
 - **Live config reload + upgrade de DB pós-`git init`:** `.taskforge/config.yaml` agora é recarregado ao vivo em `AgenticShell.reloadProjectConfig()` (sem precisar reiniciar `tf`), e após `git init` o banco `:memory:` faz upgrade automático para `.taskforge/taskforge.db`.

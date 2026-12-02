@@ -1,3 +1,11 @@
+import type { AgentRole, TaskType } from '@taskforge/shared';
+import { CostRepository, type TaskForgeDatabase } from '@taskforge/persistence';
+import { PerformanceEngine } from '@taskforge/telemetry';
+import type {
+  AgentRuntimeSignals,
+  AgentTelemetryProvider,
+  AgentWindowLoad,
+} from '@taskforge/router';
 import type { CoordinatorSessionUsage } from './types.js';
 
 export type HealthSeverity = 'ok' | 'warn' | 'high';
@@ -336,4 +344,84 @@ export class SessionHealthMonitor {
 
     return out;
   }
+}
+
+/**
+ * Combines 4-hour persistent `cost_tracking` telemetry + live in-session worker usage
+ * + historical `PerformanceEngine` stats into an `AgentTelemetryProvider` for the
+ * Smart Agent Router (zero API cost).
+ */
+export function createSmartTelemetryProvider(
+  getDb: () => TaskForgeDatabase,
+  healthMonitor?: SessionHealthMonitor,
+  windowMs = 4 * 3_600_000,
+): AgentTelemetryProvider & {
+  getRecentLoads: () => Map<string, AgentWindowLoad>;
+} {
+  const getRecentLoads = (): Map<string, AgentWindowLoad> => {
+    const loads = new Map<string, AgentWindowLoad>();
+    try {
+      const costRepo = new CostRepository(getDb());
+      for (const row of costRepo.getRecentUsageByAgent(windowMs)) {
+        loads.set(row.agentId, {
+          dispatches: row.dispatches,
+          totalTokens: row.totalTokens,
+          effectiveTokens: row.effectiveTokens,
+          totalCostUsd: row.totalCostUsd,
+        });
+      }
+    } catch {
+      // Best-effort DB lookup.
+    }
+
+    if (healthMonitor) {
+      for (const agent of healthMonitor.getWorkerUsage().byAgent) {
+        const fresh = Math.max(0, agent.totalTokens - agent.cachedInputTokens);
+        const sessionEff = fresh + Math.round(agent.cachedInputTokens * 0.1);
+        const existing = loads.get(agent.agentId);
+        if (!existing) {
+          loads.set(agent.agentId, {
+            dispatches: agent.dispatches,
+            totalTokens: agent.totalTokens,
+            effectiveTokens: sessionEff,
+          });
+        } else {
+          // Avoid double-counting worktree runs already persisted in DB; take the higher observed load.
+          existing.dispatches = Math.max(existing.dispatches, agent.dispatches);
+          existing.totalTokens = Math.max(existing.totalTokens, agent.totalTokens);
+          existing.effectiveTokens = Math.max(existing.effectiveTokens, sessionEff);
+        }
+      }
+    }
+    return loads;
+  };
+
+  return {
+    getRecentLoads,
+    getSignals(agentId: string, role: AgentRole, taskType: TaskType = 'implementation'): AgentRuntimeSignals {
+      const loads = getRecentLoads();
+      let history: AgentRuntimeSignals['history'];
+      try {
+        const perf = new PerformanceEngine(getDb());
+        const stats = perf.getAgentStats({ agentId, role, taskType });
+        if (stats.sampleSize > 0) {
+          history = {
+            sampleSize: stats.sampleSize,
+            successRate: stats.successRate,
+            firstPassRate: stats.firstPassRate,
+            averageDurationMs: stats.averageDurationMs,
+            reworkRate: stats.reworkRate,
+            costPerSuccessfulTask: stats.costPerSuccessfulTask,
+          };
+        }
+      } catch {
+        // Ignore when DB schema is minimal/unavailable.
+      }
+      return {
+        agentId,
+        recentLoad: loads.get(agentId),
+        history,
+      };
+    },
+  };
 }

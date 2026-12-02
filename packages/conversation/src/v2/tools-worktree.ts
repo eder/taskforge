@@ -25,6 +25,12 @@ import {
   type RunOrchestrator,
 } from '@taskforge/scheduler';
 import { TelemetryCollector } from '@taskforge/telemetry';
+import {
+  SmartAgentRouter,
+  classifyTaskDifficulty,
+  type AgentRuntimeSignals,
+  type AgentTelemetryProvider,
+} from '@taskforge/router';
 import { normalizeAgentAlias } from '../direct-agent-router.js';
 import type { SessionHealthMonitor } from './session-health.js';
 import type { ToolDefinition } from './types.js';
@@ -39,6 +45,7 @@ export interface WorktreeToolsDeps {
   getGitHubWorkflowService: () => GitHubWorkflowService;
   buildOrchestrator: (configOverride?: TaskForgeConfig) => RunOrchestrator;
   healthMonitor?: SessionHealthMonitor;
+  smartTelemetry?: AgentTelemetryProvider;
 }
 
 const PROJECT_MANIFESTS = [
@@ -86,11 +93,18 @@ function normalizeAgentId(raw: unknown): string | undefined {
 function buildGraphFromToolTasks(
   goalId: string,
   rawTasks: unknown[],
-  defaults: { executorAgent?: string; reviewerAgent?: string } = {},
+  defaults: {
+    executorAgent?: string;
+    reviewerAgent?: string;
+    readyAgentIds?: readonly string[];
+    smartTelemetry?: AgentTelemetryProvider;
+    onRouteDecision?: (line: string) => void;
+  } = {},
 ): TaskGraph | undefined {
   const tasks: Task[] = [];
   const now = new Date();
   const idByIndex: string[] = [];
+  const inWaveCount = new Map<string, number>();
 
   for (let i = 0; i < rawTasks.length; i++) {
     const item = rawTasks[i];
@@ -104,24 +118,78 @@ function buildGraphFromToolTasks(
     idByIndex[i] = id;
 
     const type = mapTaskType(rec.type);
-
     const scope = Array.isArray(rec.scope)
       ? rec.scope.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
       : ['**'];
 
+    const difficultyAssessment = classifyTaskDifficulty({
+      title,
+      description,
+      type,
+      scope,
+      readOnly: type === 'investigation',
+    });
+
     const explicitAgent = normalizeAgentId(rec.agent ?? rec.preferredAgent);
-    const preferredAgent =
+    let preferredAgent =
       explicitAgent ?? (type === 'review' ? defaults.reviewerAgent : defaults.executorAgent);
-    const acceptanceCriteria = Array.isArray(rec.acceptanceCriteria)
-      ? rec.acceptanceCriteria.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
-      : [];
 
     const explicitEffort =
       rec.effort === 'low' || rec.effort === 'medium' || rec.effort === 'high'
         ? rec.effort
         : undefined;
-    const tieredEffort: 'low' | 'medium' | 'high' =
-      explicitEffort ?? (type === 'investigation' || type === 'testing' ? 'low' : 'medium');
+    let tieredEffort: 'low' | 'medium' | 'high' =
+      explicitEffort ?? difficultyAssessment.recommendedEffort;
+
+    // When no explicit agent was pinned for this task and ready agents are known,
+    // use SmartAgentRouter (difficulty + historical performance + 4h quota pressure + wave spread).
+    if (!preferredAgent && defaults.readyAgentIds && defaults.readyAgentIds.length > 0) {
+      const role =
+        type === 'investigation'
+          ? 'researcher'
+          : type === 'review'
+            ? 'reviewer'
+            : type === 'testing'
+              ? 'tester'
+              : 'implementer';
+      const signalsMap = new Map<string, AgentRuntimeSignals>();
+      for (const aid of defaults.readyAgentIds) {
+        const baseSignals = defaults.smartTelemetry?.getSignals(aid, role, type) ?? { agentId: aid };
+        signalsMap.set(aid, {
+          ...baseSignals,
+          inWaveAssignments: inWaveCount.get(aid) ?? 0,
+        });
+      }
+      const decision = SmartAgentRouter.selectBestAgent({
+        candidateIds: defaults.readyAgentIds,
+        roleRequest: {
+          role,
+          requiredCapabilities: type === 'investigation' || type === 'review' ? ['canRead'] : ['canWrite'],
+          objective: `${title}: ${description}`,
+        },
+        taskInput: { title, description, type, scope, readOnly: type === 'investigation' },
+        signalsByAgent: signalsMap,
+      });
+      if (decision) {
+        preferredAgent = decision.agentId;
+        tieredEffort = explicitEffort ?? decision.recommendedEffort;
+        defaults.onRouteDecision?.(
+          `🧭 [${id}] ${decision.agentId} (effort=${tieredEffort}) — ${decision.reason}`,
+        );
+      }
+    } else if (preferredAgent) {
+      defaults.onRouteDecision?.(
+        `🧭 [${id}] ${preferredAgent} (effort=${tieredEffort}) — difficulty=${difficultyAssessment.difficulty} (explicitly pinned)`,
+      );
+    }
+
+    if (preferredAgent) {
+      inWaveCount.set(preferredAgent, (inWaveCount.get(preferredAgent) ?? 0) + 1);
+    }
+
+    const acceptanceCriteria = Array.isArray(rec.acceptanceCriteria)
+      ? rec.acceptanceCriteria.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+      : [];
 
     tasks.push({
       id,
@@ -141,6 +209,7 @@ function buildGraphFromToolTasks(
           type === 'investigation' ? 'report' : type === 'review' ? 'review' : 'mutation',
         metadata: {
           effort: tieredEffort,
+          difficulty: difficultyAssessment.difficulty,
           ...(preferredAgent ? { preferredAgent } : {}),
         },
       },
@@ -405,7 +474,13 @@ export function createWorktreeAndDeliveryTools(deps: WorktreeToolsDeps): ToolDef
 
       const preplannedGraph =
         rawTasksArray.length > 0
-          ? buildGraphFromToolTasks(goalId, rawTasksArray, { executorAgent, reviewerAgent })
+          ? buildGraphFromToolTasks(goalId, rawTasksArray, {
+              executorAgent,
+              reviewerAgent,
+              readyAgentIds,
+              smartTelemetry: deps.smartTelemetry,
+              onRouteDecision: (line) => ctx.onProgress?.(line),
+            })
           : undefined;
 
       // Always reload live project config so `.taskforge/config.yaml` edits take effect immediately.

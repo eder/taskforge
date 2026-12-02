@@ -58,6 +58,7 @@ import {
 } from './session-continuity.js';
 import {
   SessionHealthMonitor,
+  createSmartTelemetryProvider,
   type SessionHealthThresholds,
 } from './session-health.js';
 import {
@@ -200,6 +201,7 @@ export class AgenticShell {
   private githubWorkflowService: GitHubWorkflowService;
   private readonly policyGate: PolicyGate;
   private readonly healthMonitor: SessionHealthMonitor;
+  private readonly smartTelemetry: ReturnType<typeof createSmartTelemetryProvider>;
   private readonly modelClient: CoordinatorModelClient;
   private readonly coordinator: CoordinatorAgent;
   private readonly inStream: Readable;
@@ -246,6 +248,7 @@ export class AgenticShell {
     this.githubWorkflowService = new GitHubWorkflowService(this.db, this.repoRoot);
     this.policyGate = new PolicyGate(this.repoRoot, { autoApprove: options.autoApprove });
     this.healthMonitor = new SessionHealthMonitor(options.healthThresholds);
+    this.smartTelemetry = createSmartTelemetryProvider(() => this.db, this.healthMonitor);
 
     this.modelClient =
       options.modelClient ??
@@ -259,7 +262,7 @@ export class AgenticShell {
 
     const tools = [
       ...createLocalWorkspaceTools(this.gitService),
-      ...createReadOnlyMultiAgentTools(this.agentRegistry, this.healthMonitor),
+      ...createReadOnlyMultiAgentTools(this.agentRegistry, this.healthMonitor, this.smartTelemetry),
       ...createWorktreeAndDeliveryTools({
         repoRoot: this.repoRoot,
         getConfig: () => this.reloadProjectConfig(),
@@ -270,6 +273,7 @@ export class AgenticShell {
         getGitHubWorkflowService: () => this.githubWorkflowService,
         buildOrchestrator: (configOverride) => this.buildOrchestrator(configOverride),
         healthMonitor: this.healthMonitor,
+        smartTelemetry: this.smartTelemetry,
       }),
       ...createSessionContinuityTools({
         repoRoot: this.repoRoot,
@@ -511,6 +515,7 @@ export class AgenticShell {
       router,
       agentSelector: new AgentSelector(this.agentRegistry, {
         selectionHistory: assignmentRepo,
+        smartTelemetry: this.smartTelemetry,
       }),
       gitService: this.gitService,
       worktreeManager: new WorktreeManager(
@@ -540,8 +545,8 @@ export class AgenticShell {
       '4. AUTOMATIC TESTING & VERIFICATION DISCIPLINE: You ALWAYS write unit/integration tests for code you create or change, and ALWAYS verify with the project’s checks (`lint`, `typecheck`, `test`, `build`, `prisma generate` when Prisma is present) — the user should NEVER have to remind you to write or run tests.',
       '5. CLEAN BASELINE BEFORE WORKTREES: Git worktrees start from committed HEAD and cannot see uncommitted files. Before calling `dispatch_worktree_tasks`, ensure the baseline on the current branch is healthy (dependencies installed, codegen like `prisma generate` run, checks passing) and commit local scaffold/config fixes cleanly.',
       '6. AUTOMATIC PARALLEL MULTI-AGENT ORCHESTRATION: Whenever a milestone or feature spans multiple independent modules/packages (or the user asks for parallel agents):',
-      '   - Pick ONLY agents listed as `ready` in `[Workspace Context]` (NEVER pick an agent marked `not detected`). Prefer `codex` as parallel executor and `agy` (Google Antigravity/Gemini) as independent reviewer when both are `ready`.',
-      '   - Automatically decompose the work into 2–4 independent `tasks` with NON-OVERLAPPING `scope` globs (e.g. separate packages/apps/files) and `dependsOn: []`, and pass them explicitly to `dispatch_worktree_tasks(tasks=[...], maxParallel=4, executorAgent=..., reviewerAgent=...)` so 2–4 worktrees actually run simultaneously!',
+      '   - Pick ONLY agents listed as `ready` in `[Workspace Context]` (NEVER pick an agent marked `not detected`). By default, omit `executorAgent` / per-task `agent` so TaskForge’s built-in Smart Agent Router automatically selects the optimal ready agent & effort tier per task based on difficulty, cost/quota pressure, historical speed/quality, and availability. Only pin `executorAgent`/`reviewerAgent` when the user explicitly requests specific agents.',
+      '   - Automatically decompose the work into 2–4 independent `tasks` with NON-OVERLAPPING `scope` globs (e.g. separate packages/apps/files) and `dependsOn: []`, and pass them explicitly to `dispatch_worktree_tasks(tasks=[...], maxParallel=4)` so 2–4 worktrees actually run simultaneously!',
       '   - For multi-agent read-only research/spec reading (works even without Git): run `list_dir` first, then call `dispatch_readonly_agents` distributing the real files across the ready agents.',
       '   - When a previous worktree run already saved candidate branches (`taskforge/candidate/*`), inspect them with `git_inspect(action="diff", branch="...")` or resume with `resume_worktree_run` before redoing work.',
       '7. DELIVER CLEANLY & BE TOKEN-CONSCIOUS: Read only the files/line ranges needed instead of dumping huge files repeatedly. After a worktree run succeeds, inspect/apply or summarize the branch & verified test results clearly. Report what actually changed, what checks passed, and any genuine blocker that requires human credentials.',
@@ -947,15 +952,34 @@ export class AgenticShell {
       const reports = await AgentDetector.detect(this.agentRegistry.list());
       const quota = AgentQuotaTracker.getInstance();
       const effort = this.modelClient.getReasoningEffort?.();
+      const recentLoads = this.smartTelemetry.getRecentLoads();
       const cardLines = [
         `${colors.gray}Brain:${colors.reset} ${colors.bold}${colors.white}${brain.provider}${colors.reset} ${colors.cyan}(${brain.model}${effort ? ` · effort:${effort}` : ''})${colors.reset} — ${brain.ready ? `${colors.green}ready${colors.reset}` : `${colors.yellow}${brain.detail ?? 'unavailable'}${colors.reset}`}`,
+        `${colors.gray}Routing:${colors.reset} ${colors.green}Smart Agent Router${colors.reset} ${colors.dim}(difficulty · 4h quota pressure · history · failover)${colors.reset}`,
         '',
         ...reports.map((r) => {
           const ok = r.ready && quota.isAvailable(r.id);
-          return theme.agentPill(r.id, r.name, ok, r.quotaStatus, r.quotaReason, r.resetAt);
+          const pill = theme.agentPill(r.id, r.name, ok, r.quotaStatus, r.quotaReason, r.resetAt);
+          const load = recentLoads.get(r.id);
+          if (!load || (load.effectiveTokens === 0 && load.dispatches === 0)) {
+            return pill;
+          }
+          const tokStr =
+            load.effectiveTokens >= 1_000_000
+              ? `${(load.effectiveTokens / 1_000_000).toFixed(1)}M`
+              : load.effectiveTokens >= 1_000
+                ? `${Math.round(load.effectiveTokens / 1_000)}k`
+                : String(load.effectiveTokens);
+          const pressureTag =
+            load.effectiveTokens >= 1_200_000 || load.dispatches >= 8
+              ? `${colors.yellow}high load${colors.reset}`
+              : load.effectiveTokens >= 450_000 || load.dispatches >= 4
+                ? `${colors.cyan}moderate${colors.reset}`
+                : `${colors.dim}light${colors.reset}`;
+          return `${pill}  ${colors.dim}4h:${tokStr} (${load.dispatches}x · ${colors.reset}${pressureTag}${colors.dim})${colors.reset}`;
         }),
       ];
-      return theme.box('✦ Coordinator & Workers', cardLines, 66);
+      return theme.box('✦ Coordinator & Workers', cardLines, 72);
     }
     if (text === '/model' || text.startsWith('/model ')) {
       const requested = text.slice('/model'.length).trim();

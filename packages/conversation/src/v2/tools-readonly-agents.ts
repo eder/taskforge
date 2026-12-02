@@ -6,6 +6,11 @@ import {
   type AgentAdapter,
   type AgentRegistry,
 } from '@taskforge/agents';
+import {
+  SmartAgentRouter,
+  type AgentRuntimeSignals,
+  type AgentTelemetryProvider,
+} from '@taskforge/router';
 import { normalizeAgentAlias } from '../direct-agent-router.js';
 import type { SessionHealthMonitor } from './session-health.js';
 import type { ToolDefinition } from './types.js';
@@ -60,6 +65,7 @@ async function runWithConcurrency<T, R>(
 export function createReadOnlyMultiAgentTools(
   agentRegistry: AgentRegistry,
   healthMonitor?: SessionHealthMonitor,
+  smartTelemetry?: AgentTelemetryProvider,
 ): ToolDefinition[] {
   const listAgentsTool: ToolDefinition = {
     name: 'list_agents',
@@ -189,11 +195,55 @@ export function createReadOnlyMultiAgentTools(
         `⚡ Launching ${tasks.length} read-only worker(s) (concurrency ${maxParallel}, pool: ${fallbackPool.join(', ')})`,
       );
 
+      // Pre-assign each task with SmartAgentRouter when no explicit per-task agent was set,
+      // balancing across difficulty, recent 4h quota load, historical speed/quality, and wave spread.
+      const inWaveCounts = new Map<string, number>();
+      const plannedAssignments = tasks.map((task, idx) => {
+        if (task.agent && readyAdapters.has(task.agent)) {
+          inWaveCounts.set(task.agent, (inWaveCounts.get(task.agent) ?? 0) + 1);
+          return {
+            agentId: task.agent,
+            effort:
+              args.effort === 'low' || args.effort === 'medium' || args.effort === 'high'
+                ? (args.effort as 'low' | 'medium' | 'high')
+                : ('low' as const),
+          };
+        }
+        const signalsMap = new Map<string, AgentRuntimeSignals>();
+        for (const aid of fallbackPool) {
+          const base = smartTelemetry?.getSignals(aid, 'researcher', 'investigation') ?? { agentId: aid };
+          signalsMap.set(aid, { ...base, inWaveAssignments: inWaveCounts.get(aid) ?? 0 });
+        }
+        const decision = SmartAgentRouter.selectBestAgent({
+          candidateIds: fallbackPool,
+          roleRequest: {
+            role: 'researcher',
+            requiredCapabilities: ['canRead'],
+            objective: `${task.title}: ${task.prompt}`,
+          },
+          taskInput: {
+            title: task.title,
+            description: task.prompt,
+            type: 'investigation',
+            scope: task.files,
+            readOnly: true,
+          },
+          signalsByAgent: signalsMap,
+        });
+        const chosenId = decision?.agentId ?? fallbackPool[idx % fallbackPool.length];
+        const effort: 'low' | 'medium' | 'high' =
+          args.effort === 'low' || args.effort === 'medium' || args.effort === 'high'
+            ? (args.effort as 'low' | 'medium' | 'high')
+            : (decision?.recommendedEffort ?? 'low');
+        inWaveCounts.set(chosenId, (inWaveCounts.get(chosenId) ?? 0) + 1);
+        if (decision) {
+          ctx.onProgress?.(`🧭 [R${idx + 1}] ${chosenId} (effort=${effort}) — ${decision.reason}`);
+        }
+        return { agentId: chosenId, effort };
+      });
+
       const outcomes = await runWithConcurrency(tasks, maxParallel, async (task, idx): Promise<ReadOnlyWorkerOutcome> => {
-        const chosenId =
-          task.agent && readyAdapters.has(task.agent)
-            ? task.agent
-            : fallbackPool[idx % fallbackPool.length];
+        const { agentId: chosenId, effort: requestedEffort } = plannedAssignments[idx];
         const adapter = readyAdapters.get(chosenId)!;
         const start = Date.now();
         ctx.onProgress?.(`  ▶ [${idx + 1}/${tasks.length}] ${adapter.name}: ${task.title}`);
@@ -227,10 +277,6 @@ export function createReadOnlyMultiAgentTools(
           branchName: 'readonly',
           status: 'running',
         };
-        const requestedEffort =
-          args.effort === 'low' || args.effort === 'medium' || args.effort === 'high'
-            ? args.effort
-            : 'low';
         const context: AgentContext = {
           worktreePath: ctx.repoRoot,
           task: {

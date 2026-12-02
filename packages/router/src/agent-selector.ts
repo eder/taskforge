@@ -1,6 +1,11 @@
 import { AgentRegistry, AgentAdapter, AgentQuotaTracker } from '@taskforge/agents';
 import { RoleRequest } from './router-types.js';
 import { AgentFitScorer } from './agent-fit.js';
+import {
+  SmartAgentRouter,
+  classifyTaskDifficulty,
+  type AgentTelemetryProvider,
+} from './smart-agent-router.js';
 
 export interface SelectedAgentAssignment {
   roleRequest: RoleRequest;
@@ -26,6 +31,8 @@ export interface AgentSelectionHistory {
 
 export interface AgentSelectorOptions {
   selectionHistory?: AgentSelectionHistory;
+  /** Optional live telemetry provider enabling difficulty, performance, and quota-pressure-aware scoring. */
+  smartTelemetry?: AgentTelemetryProvider;
 }
 
 export interface AgentSelectionContext {
@@ -202,6 +209,52 @@ export class AgentSelector {
     preferredAgent?: string,
   ): { agent: AgentAdapter; score: number; reason: string } | undefined {
     if (candidates.length === 0) return undefined;
+
+    const smartTelemetry = this.options.smartTelemetry;
+    if (smartTelemetry) {
+      const difficultyAssessment = classifyTaskDifficulty({
+        description: req.objective,
+        type:
+          req.role === 'researcher'
+            ? 'investigation'
+            : req.role === 'reviewer' || req.role === 'architecture_reviewer' || req.role === 'critic'
+              ? 'review'
+              : req.role === 'tester' || req.role === 'reproduction_engineer'
+                ? 'testing'
+                : 'implementation',
+        readOnly: req.role === 'researcher',
+      });
+      const scored = candidates.map((agent) => ({
+        agent,
+        smart: SmartAgentRouter.scoreCandidate(
+          agent.id,
+          req,
+          difficultyAssessment.difficulty,
+          smartTelemetry.getSignals(agent.id, req.role),
+        ),
+      }));
+      const bestScore = Math.max(...scored.map((item) => item.smart.totalScore));
+      const bestFit = scored.filter((item) => item.smart.totalScore === bestScore);
+      const preferredBestFit =
+        preferredAgent !== undefined
+          ? bestFit.find((item) => item.agent.id === preferredAgent)
+          : undefined;
+      const chosen =
+        preferredBestFit?.agent ??
+        this.chooseFairCandidate(
+          bestFit.map((item) => item.agent),
+          req,
+          selectionKey,
+        );
+      if (!chosen) return undefined;
+      const win = bestFit.find((item) => item.agent.id === chosen.id)!.smart;
+      const detail = win.reasons.length > 0 ? win.reasons.join('; ') : `fit=${win.fitScore}`;
+      return {
+        agent: chosen,
+        score: win.totalScore,
+        reason: `smart route (difficulty=${difficultyAssessment.difficulty}, effort=${difficultyAssessment.recommendedEffort}, score=${win.totalScore}): ${detail}`,
+      };
+    }
 
     const assessed = candidates.map((agent) => ({
       agent,

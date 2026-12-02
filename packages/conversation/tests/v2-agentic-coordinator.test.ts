@@ -1613,4 +1613,123 @@ describe('TaskForge v2 — End-to-End AgenticShell (Non-Git Read-Only Multi-Agen
     expect(usageAfterClear.inputTokens).toBe(0);
     expect(plain(await shell.handleInput('/cost'))).toContain('Total     : 0 tokens');
   });
+
+  it('uses SmartAgentRouter end-to-end in dispatch_readonly_agents and displays 4h quota load in /agents', async () => {
+    const usedAgents: string[] = [];
+    const registry = new AgentRegistry(false);
+    registry.register(
+      makeStubAdapter('codex', 'Codex CLI', {
+        onExecute: () => {
+          usedAgents.push('codex');
+          return {
+            success: true,
+            message: 'codex ok',
+            output: 'Codex output',
+            durationMs: 50,
+            usage: {
+              inputTokens: 2_800_000,
+              cachedInputTokens: 0,
+              outputTokens: 20_000,
+              totalTokens: 2_820_000,
+              source: 'provider_reported',
+            },
+          };
+        },
+      }),
+    );
+    registry.register(
+      makeStubAdapter('claude', 'Claude Code', {
+        onExecute: () => {
+          usedAgents.push('claude');
+          return {
+            success: true,
+            message: 'claude ok',
+            output: 'Claude output',
+            durationMs: 50,
+            usage: { inputTokens: 10_000, outputTokens: 1_000, totalTokens: 11_000, source: 'provider_reported' },
+          };
+        },
+      }),
+    );
+    registry.register(
+      makeStubAdapter('agy', 'Google Antigravity', {
+        onExecute: () => {
+          usedAgents.push('agy');
+          return {
+            success: true,
+            message: 'agy ok',
+            output: 'Agy output',
+            durationMs: 50,
+            usage: { inputTokens: 10_000, outputTokens: 1_000, totalTokens: 11_000, source: 'provider_reported' },
+          };
+        },
+      }),
+    );
+
+    const progress: string[] = [];
+    const output = new PassThrough();
+    output.on('data', (chunk) => progress.push(plain(String(chunk))));
+
+    const model = new ScriptedModelClient((_req, turn) => {
+      if (turn === 0) {
+        return {
+          text: '',
+          providerLabel: 'OpenAI (gpt-5.4-nano)',
+          toolCalls: [
+            {
+              id: 'ro-heavy',
+              name: 'dispatch_readonly_agents',
+              args: {
+                tasks: [{ title: 'Heavy Codex check', prompt: 'Inspect repo', agent: 'codex' }],
+              },
+            },
+          ],
+        };
+      }
+      if (turn === 1) {
+        // Second batch without explicit agent: SmartAgentRouter MUST spare overloaded codex!
+        return {
+          text: '',
+          providerLabel: 'OpenAI (gpt-5.4-nano)',
+          toolCalls: [
+            {
+              id: 'ro-smart',
+              name: 'dispatch_readonly_agents',
+              args: {
+                tasks: [
+                  {
+                    title: 'Analyze distributed architecture',
+                    prompt: 'Inspect architecture invariants and security boundaries across the repo',
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        text: 'Roteamento inteligente concluído.',
+        providerLabel: 'OpenAI (gpt-5.4-nano)',
+        toolCalls: [],
+      };
+    }, 'gpt-5.4-nano');
+
+    shell = new AgenticShell({
+      repoRoot: dir,
+      agentRegistry: registry,
+      modelClient: model,
+      autoApprove: true,
+      output,
+    });
+
+    await shell.handleInput('faça duas análises inteligentes');
+    expect(usedAgents[0]).toBe('codex');
+    // Second dispatch MUST NOT pick overloaded codex (2.8M tokens) — picks claude or agy instead!
+    expect(usedAgents[1]).not.toBe('codex');
+    expect(progress.join('\n')).toContain('🧭 [R1]');
+
+    const agentsCard = plain(await shell.handleInput('/agents'));
+    expect(agentsCard).toContain('Smart Agent Router');
+    expect(agentsCard).toContain('high load');
+  });
 });

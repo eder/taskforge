@@ -78,6 +78,9 @@ export function formatV2ProgressLine(rawLine: string): string {
   if (trimmed.startsWith('↻')) {
     return `  ${colors.brandLight}↻${colors.reset} ${trimmed.slice(1).trim()}`;
   }
+  if (trimmed.startsWith('🧭')) {
+    return `  ${colors.brand}🧭${colors.reset} ${colors.lightGray}${trimmed.slice(2).trim()}${colors.reset}`;
+  }
 
   return `  ${colors.dim}${trimmed}${colors.reset}`;
 }
