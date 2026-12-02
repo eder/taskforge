@@ -7,4 +7,5 @@ export * from './tools-readonly-agents.js';
 export * from './tools-worktree.js';
 export * from './session-continuity.js';
 export * from './session-health.js';
+export * from './terminal-ui.js';
 export * from './agentic-shell.js';

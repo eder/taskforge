@@ -41,7 +41,8 @@ import {
 import { PerformanceEngine } from '@taskforge/telemetry';
 import { DeliveryService, GitHubWorkflowService } from '@taskforge/integration';
 import { RunOrchestrator } from '@taskforge/scheduler';
-import { colors } from '../theme.js';
+import { colors, theme } from '../theme.js';
+import type { SlashCommandItem } from '../slash-menu.js';
 import { loadProjectMemory } from '../project-memory.js';
 import { CoordinatorAgent } from './coordinator-agent.js';
 import { AutoCoordinatorClient, type FetchLike } from './model-client.js';
@@ -59,6 +60,11 @@ import {
   SessionHealthMonitor,
   type SessionHealthThresholds,
 } from './session-health.js';
+import {
+  V2TerminalUI,
+  formatV2ProgressLine,
+  type V2StatusSnapshot,
+} from './terminal-ui.js';
 import type {
   CoordinatorMessage,
   CoordinatorModelClient,
@@ -155,6 +161,10 @@ export const V2_SLASH_COMMANDS: readonly string[] = SLASH_HELP_LINES.map(([cmd])
   c.startsWith('/'),
 );
 
+export const V2_SLASH_MENU_ITEMS: SlashCommandItem[] = SLASH_HELP_LINES.filter(([cmd]) =>
+  cmd.startsWith('/'),
+).map(([cmd, desc]) => ({ cmd, desc }));
+
 /**
  * Native readline Tab-completer for TaskForge v2 slash commands.
  * Completes `/e` -> `/exit`, `/rec` -> `/recover`, and lists all v2 commands on `/`.
@@ -198,6 +208,8 @@ export class AgenticShell {
   private inRepo: boolean;
   private sessionState: ShellSessionState = { kind: 'idle' };
   private lastDynamicContextFields?: Record<string, string>;
+  private activeTerminalUI?: V2TerminalUI;
+  private lastKnownBranch = 'no-git';
 
   constructor(private readonly options: AgenticShellOptions = {}) {
     this.repoRoot = options.repoRoot ?? process.cwd();
@@ -674,80 +686,123 @@ export class AgenticShell {
 
   async renderBanner(): Promise<string> {
     await this.refreshRepoState();
-    const brain = await this.modelClient.describe();
-    const reports = await AgentDetector.detect(this.agentRegistry.list());
+    const [brain, reports, status] = await Promise.all([
+      this.modelClient.describe(),
+      AgentDetector.detect(this.agentRegistry.list()),
+      this.inRepo ? this.gitService.getStatus(this.repoRoot).catch(() => undefined) : Promise.resolve(undefined),
+    ]);
     const quota = AgentQuotaTracker.getInstance();
 
-    let gitLabel = `${colors.yellow}not a git repository${colors.reset} ${colors.dim}(read-only agents work; git init needed for worktrees)${colors.reset}`;
+    let gitLabel = `${colors.yellow}not a git repository${colors.reset} ${colors.dim}(read-only agents ready · git init for worktrees)${colors.reset}`;
     if (this.inRepo) {
-      const status = await this.gitService.getStatus(this.repoRoot).catch(() => undefined);
       if (status) {
-        const headNote = status.headCommit === 'EMPTY_TREE' ? ' · no commits yet' : '';
-        const dirtyNote = status.isClean ? 'clean' : `${status.uncommittedFiles.length} uncommitted`;
-        gitLabel = `${colors.green}${status.currentBranch}${colors.reset} ${colors.dim}(${dirtyNote}${headNote})${colors.reset}`;
+        this.lastKnownBranch = status.currentBranch || 'main';
+        const headNote = status.headCommit === 'EMPTY_TREE' ? ' · unborn HEAD' : '';
+        const dirtyNote = status.isClean
+          ? `${colors.green}clean${colors.reset}`
+          : `${colors.yellow}${status.uncommittedFiles.length} uncommitted${colors.reset}`;
+        gitLabel = `${colors.cyan}${colors.bold}${status.currentBranch}${colors.reset} ${colors.dim}(${colors.reset}${dirtyNote}${colors.dim}${headNote})${colors.reset}`;
       } else {
+        this.lastKnownBranch = 'git';
         gitLabel = `${colors.green}git repository${colors.reset}`;
       }
+    } else {
+      this.lastKnownBranch = 'no-git';
     }
 
     const agentLines = reports.map((r) => {
       const ok = r.ready && quota.isAvailable(r.id);
-      const dot = ok ? `${colors.green}●${colors.reset}` : `${colors.dim}○${colors.reset}`;
-      const status = !r.ready
-        ? `${colors.dim}not detected${colors.reset}`
-        : ok
-          ? `${colors.green}ready${colors.reset}`
-          : `${colors.yellow}quota cooldown${colors.reset}`;
-      return `    ${dot} ${r.name.padEnd(18)} [${r.id.padEnd(6)}] ${status}`;
+      return `    ${theme.agentPill(r.id, r.name, ok, r.quotaStatus, r.quotaReason, r.resetAt)}`;
     });
 
+    const effort = this.modelClient.getReasoningEffort?.();
     const brainDot = brain.ready ? `${colors.green}●${colors.reset}` : `${colors.yellow}○${colors.reset}`;
+    const effortTag = effort ? ` ${colors.dim}· effort:${effort}${colors.reset}` : '';
     const brainStatus = brain.ready
-      ? `${brainDot} ${colors.bold}${brain.provider}${colors.reset} ${colors.dim}(${brain.model})${colors.reset}`
+      ? `${brainDot} ${colors.bold}${colors.white}${brain.provider}${colors.reset} ${colors.cyan}${brain.model}${colors.reset}${effortTag}`
       : `${brainDot} ${colors.yellow}${brain.provider}${colors.reset} ${colors.dim}(${brain.detail ?? brain.model})${colors.reset}`;
 
     const rule = ` ${colors.darkGray}${'─'.repeat(65)}${colors.reset}`;
+    const titleLeft = `  ${colors.brand}✦${colors.reset} ${colors.bold}${colors.white}TaskForge Control Plane${colors.reset}`;
+    const versionRight = `${colors.dim}v${TASKFORGE_VERSION} · ${colors.cyan}v2${colors.reset}`;
     return [
       '',
       ` ${colors.brand}╭─────────────────────────────────────────────────────────────────╮${colors.reset}`,
-      ` ${colors.brand}│${colors.reset}  ${colors.brand}✦${colors.reset} ${colors.bold}TaskForge Control Plane${colors.reset}                    ${colors.dim}v${TASKFORGE_VERSION} · v2${colors.reset}  ${colors.brand}│${colors.reset}`,
+      ` ${colors.brand}│${colors.reset}${titleLeft}                    ${versionRight}  ${colors.brand}│${colors.reset}`,
       ` ${colors.brand}│${colors.reset}  ${colors.dim}Agentic coordinator & multi-agent git-worktree engine${colors.reset}          ${colors.brand}│${colors.reset}`,
       ` ${colors.brand}╰─────────────────────────────────────────────────────────────────╯${colors.reset}`,
       '',
-      `  ${colors.dim}Workspace${colors.reset}   ${this.repoRoot}`,
-      `  ${colors.dim}Git Status${colors.reset}  ${gitLabel}`,
-      `  ${colors.dim}Coordinator${colors.reset} ${brainStatus}`,
+      `  ${colors.gray}Workspace${colors.reset}   ${colors.lightGray}${this.repoRoot}${colors.reset}`,
+      `  ${colors.gray}Git Status${colors.reset}  ${gitLabel}`,
+      `  ${colors.gray}Coordinator${colors.reset} ${brainStatus}`,
       ...(this.policyGate.isAutoApproveEnabled()
-        ? [`  ${colors.dim}Approvals${colors.reset}   ${colors.yellow}auto-approve (--yes)${colors.reset} ${colors.dim}· toggle with /auto${colors.reset}`]
+        ? [`  ${colors.gray}Approvals${colors.reset}   ${colors.yellow}⚡ auto-approve (--yes)${colors.reset} ${colors.dim}· toggle with /auto${colors.reset}`]
         : []),
       '',
-      `  ${colors.dim}Workers${colors.reset}`,
+      `  ${colors.gray}Workers${colors.reset}`,
       ...agentLines,
       '',
-      `  ${colors.dim}Shortcuts${colors.reset}   !cmd · /model · /cost · /agents · /runs · /undo · /help · /exit`,
+      `  ${colors.gray}Controls${colors.reset}    ${colors.cyan}/${colors.reset} menu ${colors.darkGray}·${colors.reset} ${colors.cyan}#file${colors.reset} Tab ${colors.darkGray}·${colors.reset} ${colors.cyan}!cmd${colors.reset} shell ${colors.darkGray}·${colors.reset} ${colors.cyan}Shift+Enter${colors.reset} newline ${colors.darkGray}·${colors.reset} ${colors.cyan}Ctrl+C${colors.reset} cancel`,
       rule,
       '',
     ].join('\n');
   }
 
+  private async getStatusSnapshot(): Promise<V2StatusSnapshot> {
+    const brain = await this.modelClient.describe();
+    const u = this.coordinator.getSessionUsage();
+    const historyCount = this.coordinator.getHistory().length;
+    const cacheHitPct =
+      u.inputTokens > 0 ? Math.round((u.cachedInputTokens / u.inputTokens) * 100) : 0;
+    const apiHealth = this.healthMonitor.assessApiHealth(u, historyCount);
+    const workerHealth = this.healthMonitor.assessWorkerHealth();
+    const w = this.healthMonitor.getWorkerUsage();
+
+    if (this.inRepo) {
+      const status = await this.gitService.getStatus(this.repoRoot).catch(() => undefined);
+      if (status?.currentBranch) {
+        this.lastKnownBranch = status.currentBranch;
+      }
+    } else {
+      this.lastKnownBranch = 'no-git';
+    }
+
+    return {
+      branch: this.lastKnownBranch,
+      model: brain.model,
+      effort: this.modelClient.getReasoningEffort?.(),
+      autoApprove: this.policyGate.isAutoApproveEnabled(),
+      awaitingApproval: this.sessionState.kind === 'awaiting_approval',
+      totalTokens: u.totalTokens,
+      cacheHitPct,
+      apiSeverity: apiHealth.severity,
+      workerSeverity: workerHealth.severity,
+      workerDispatches: w.dispatches,
+    };
+  }
+
   private formatApprovalPrompt(request: PendingApprovalRequest, preamble?: string): string {
     const canAllowSession = request.items.some((i) => i.allowSessionOption);
     const categories = [...new Set(request.items.map((i) => i.category))].join(', ');
-    const lines: string[] = [];
-    if (preamble) {
-      lines.push(preamble, '');
-    }
-    lines.push(`${colors.brand}✦ ${colors.bold}Approval Required${colors.reset}`);
+    const cardLines: string[] = [];
     for (const item of request.items) {
-      lines.push(`  ${colors.yellow}•${colors.reset} ${item.summary}`);
+      const itemLines = item.summary.split('\n');
+      cardLines.push(`${colors.yellow}▸${colors.reset} ${colors.white}${itemLines[0]}${colors.reset}`);
+      for (const extra of itemLines.slice(1)) {
+        cardLines.push(`  ${colors.dim}${extra}${colors.reset}`);
+      }
     }
     const sessionHint = canAllowSession
-      ? `  ·  ${colors.cyan}a${colors.reset}/always (${categories} this session)`
+      ? `  ${colors.darkGray}·${colors.reset}  ${colors.cyan}a${colors.reset}${colors.dim}/always (${categories})${colors.reset}`
       : '';
-    lines.push(
-      `  ${colors.dim}[Enter / y / sim] allow${sessionHint}  ·  [n / não] cancel  ·  or type new instructions${colors.reset}`,
+    cardLines.push(
+      '',
+      `${colors.green}${colors.bold}Enter${colors.reset}${colors.dim}/y/sim allow${colors.reset}${sessionHint}  ${colors.darkGray}·${colors.reset}  ${colors.red}n${colors.reset}${colors.dim}/não cancel${colors.reset}  ${colors.darkGray}·${colors.reset}  ${colors.dim}or type new instructions${colors.reset}`,
     );
-    return lines.join('\n');
+
+    const card = theme.box('✦ Approval Required', cardLines, 66);
+    if (!preamble) return card;
+    return `${theme.renderMarkdown(preamble)}\n\n${card}`;
   }
 
   private formatOutcome(outcome: CoordinatorTurnOutcome): string {
@@ -759,21 +814,29 @@ export class AgenticShell {
     if (outcome.kind === 'error') {
       return `  ${colors.red}✖ ${outcome.message}${colors.reset}`;
     }
+    const rendered = theme.renderMarkdown(outcome.text);
     const warnings = this.healthMonitor.collectNewWarnings(
       this.coordinator.getSessionUsage(),
       this.coordinator.getHistory().length,
     );
     if (warnings.length === 0) {
-      return outcome.text;
+      return rendered;
     }
     const formattedWarnings = warnings
       .map((w) => `  ${colors.yellow}${w}${colors.reset}`)
       .join('\n');
-    return `${outcome.text}\n\n${formattedWarnings}`;
+    return `${rendered}\n\n${formattedWarnings}`;
   }
 
   private writeProgress(line: string): void {
-    this.outStream.write(`  ${colors.dim}${line}${colors.reset}\n`);
+    if (this.activeTerminalUI) {
+      this.activeTerminalUI.writeProgress(line);
+      return;
+    }
+    const formatted = formatV2ProgressLine(line);
+    if (formatted) {
+      this.outStream.write(`${formatted}\n`);
+    }
   }
 
   async handleInput(rawInput: string, abortSignal?: AbortSignal): Promise<string> {
@@ -870,25 +933,29 @@ export class AgenticShell {
       return 'Session closed.';
     }
     if (text === '/help' || text === '/') {
-      return [
-        `${colors.brand}✦ ${colors.bold}TaskForge v2 Commands${colors.reset} ${colors.dim}(press Tab after / to autocomplete)${colors.reset}`,
-        `  ${colors.dim}Or talk naturally in any language — the Coordinator inspects files, runs shell commands, and dispatches parallel agents automatically.${colors.reset}`,
+      const helpLines = [
+        `${colors.dim}Type / for the live command dropdown, #file + Tab for paths, or talk naturally.${colors.reset}`,
         '',
-        ...SLASH_HELP_LINES.map(([cmd, desc]) => `  ${colors.cyan}${cmd.padEnd(10)}${colors.reset} ${desc}`),
-      ].join('\n');
+        ...SLASH_HELP_LINES.map(
+          ([cmd, desc]) => `${colors.cyan}${colors.bold}${cmd.padEnd(10)}${colors.reset} ${colors.lightGray}${desc}${colors.reset}`,
+        ),
+      ];
+      return theme.box('✦ TaskForge v2 Commands', helpLines, 66);
     }
     if (text === '/agents') {
       const brain = await this.modelClient.describe();
       const reports = await AgentDetector.detect(this.agentRegistry.list());
       const quota = AgentQuotaTracker.getInstance();
-      return [
-        `${colors.brand}✦ ${colors.bold}Coordinator & Workers${colors.reset}`,
-        `  Brain: ${brain.provider} (${brain.model}) — ${brain.ready ? 'ready' : brain.detail ?? 'unavailable'}`,
+      const effort = this.modelClient.getReasoningEffort?.();
+      const cardLines = [
+        `${colors.gray}Brain:${colors.reset} ${colors.bold}${colors.white}${brain.provider}${colors.reset} ${colors.cyan}(${brain.model}${effort ? ` · effort:${effort}` : ''})${colors.reset} — ${brain.ready ? `${colors.green}ready${colors.reset}` : `${colors.yellow}${brain.detail ?? 'unavailable'}${colors.reset}`}`,
+        '',
         ...reports.map((r) => {
-          const st = !r.ready ? 'not detected' : quota.isAvailable(r.id) ? 'ready' : 'quota cooldown';
-          return `  - ${r.name} [${r.id}]: ${st}`;
+          const ok = r.ready && quota.isAvailable(r.id);
+          return theme.agentPill(r.id, r.name, ok, r.quotaStatus, r.quotaReason, r.resetAt);
         }),
-      ].join('\n');
+      ];
+      return theme.box('✦ Coordinator & Workers', cardLines, 66);
     }
     if (text === '/model' || text.startsWith('/model ')) {
       const requested = text.slice('/model'.length).trim();
@@ -966,22 +1033,22 @@ export class AgenticShell {
               .join(' · ')
           : 'none yet';
 
-      return [
-        `${colors.brand}✦ ${colors.bold}Session Token & Cache Usage${colors.reset}`,
-        `  ${colors.bold}Coordinator (API)${colors.reset} — ${apiBadge}`,
-        `  Model     : ${brain.provider} (${brain.model})`,
-        `  Context   : ${u.lastInputTokens.toLocaleString()} tokens/turn (${historyCount} msgs · ${u.modelTurns} API turns)`,
-        `  Input     : ${u.inputTokens.toLocaleString()} tokens (${u.cachedInputTokens.toLocaleString()} cached · ${cachePct}% cache hit)`,
-        `  Output    : ${u.outputTokens.toLocaleString()} tokens`,
-        `  Total     : ${u.totalTokens.toLocaleString()} tokens`,
-        costLine,
+      const costCardLines = [
+        `${colors.bold}${colors.white}Coordinator (API)${colors.reset} — ${apiBadge}`,
+        `${colors.gray}Model     :${colors.reset} ${colors.cyan}${brain.provider} (${brain.model})${colors.reset}`,
+        `${colors.gray}Context   :${colors.reset} ${u.lastInputTokens.toLocaleString()} tokens/turn ${colors.dim}(${historyCount} msgs · ${u.modelTurns} API turns)${colors.reset}`,
+        `${colors.gray}Input     :${colors.reset} ${u.inputTokens.toLocaleString()} tokens ${colors.dim}(${u.cachedInputTokens.toLocaleString()} cached · ${cachePct}% cache hit)${colors.reset}`,
+        `${colors.gray}Output    :${colors.reset} ${u.outputTokens.toLocaleString()} tokens`,
+        `${colors.gray}Total     :${colors.reset} ${u.totalTokens.toLocaleString()} tokens`,
+        costLine.trimStart(),
         '',
-        `  ${colors.bold}Workers (Agentes)${colors.reset} — ${workerBadge}`,
-        `  Dispatches: ${w.dispatches} (${w.worktreeRuns} worktree run(s), ${w.readonlyBatches} read-only batch(es))`,
-        `  Tokens    : ${w.totalTokens.toLocaleString()} total${w.cachedInputTokens > 0 ? ` (${w.cachedInputTokens.toLocaleString()} cached)` : ''}`,
-        `  Active    : ${(w.durationMs / 1000).toFixed(1)}s`,
-        `  By Agent  : ${agentBreakdown}`,
-      ].join('\n');
+        `${colors.bold}${colors.white}Workers (Agentes)${colors.reset} — ${workerBadge}`,
+        `${colors.gray}Dispatches:${colors.reset} ${w.dispatches} ${colors.dim}(${w.worktreeRuns} worktree run(s), ${w.readonlyBatches} read-only batch(es))${colors.reset}`,
+        `${colors.gray}Tokens    :${colors.reset} ${w.totalTokens.toLocaleString()} total${w.cachedInputTokens > 0 ? ` ${colors.dim}(${w.cachedInputTokens.toLocaleString()} cached)${colors.reset}` : ''}`,
+        `${colors.gray}Active    :${colors.reset} ${(w.durationMs / 1000).toFixed(1)}s`,
+        `${colors.gray}By Agent  :${colors.reset} ${agentBreakdown}`,
+      ];
+      return theme.box('✦ Session Token & Cache Usage', costCardLines, 66);
     }
     if (text === '/runs') {
       const runRepo = new RunRepository(this.db);
@@ -1060,65 +1127,49 @@ export class AgenticShell {
   }
 
   async start(): Promise<void> {
+    const isTTY = Boolean(
+      (this.inStream as NodeJS.ReadStream).isTTY &&
+      (this.outStream as NodeJS.WriteStream).isTTY &&
+      this.outStream === process.stdout,
+    );
+
+    if (isTTY) {
+      const ui = new V2TerminalUI(this.inStream, this.outStream, V2_SLASH_MENU_ITEMS);
+      this.activeTerminalUI = ui;
+      try {
+        await ui.runLoop({
+          repoRoot: this.repoRoot,
+          commands: V2_SLASH_MENU_ITEMS,
+          getStatusSnapshot: () => this.getStatusSnapshot(),
+          renderBanner: () => this.renderBanner(),
+          handleInput: (line, signal) => this.handleInput(line, signal),
+          onClose: () => this.close(),
+        });
+      } finally {
+        this.activeTerminalUI = undefined;
+      }
+      return;
+    }
+
+    // Non-interactive / pipe / test stream fallback (zero ANSI scroll-region control codes)
     const banner = await this.renderBanner();
     this.outStream.write(banner);
 
-    const isTTY = Boolean((this.inStream as NodeJS.ReadStream).isTTY);
     const rl = readline.createInterface({
       input: this.inStream,
-      output: isTTY ? this.outStream : undefined,
-      terminal: isTTY,
+      output: undefined,
+      terminal: false,
       completer: completeSlashCommand,
     });
 
-    const promptString = () =>
-      this.sessionState.kind === 'awaiting_approval'
-        ? `${colors.yellow}[approve]${colors.reset} > `
-        : `${colors.brand}tf>${colors.reset} `;
-
-    const onSigInt = () => {
-      if (this.sessionState.kind === 'thinking' || this.sessionState.kind === 'running_workers') {
-        this.sessionState.abort.abort(new Error('Interrupted by user'));
-        this.outStream.write(`\n  ${colors.yellow}▲ Interrupted.${colors.reset}\n`);
-        return;
-      }
-      this.outStream.write('\n');
-      rl.close();
-    };
-    process.on('SIGINT', onSigInt);
-
     try {
-      if (!isTTY) {
-        for await (const line of rl) {
-          const reply = await this.handleInput(line);
-          if (reply) this.outStream.write(`${reply}\n`);
-          if (reply === 'Session closed.') break;
-        }
-        return;
+      for await (const line of rl) {
+        const reply = await this.handleInput(line);
+        if (reply) this.outStream.write(`${reply}\n`);
+        if (reply === 'Session closed.') break;
       }
-
-      await new Promise<void>((resolve) => {
-        const ask = () => {
-          rl.question(promptString(), async (line) => {
-            try {
-              const reply = await this.handleInput(line);
-              if (reply) this.outStream.write(`\n${reply}\n\n`);
-              if (reply === 'Session closed.') {
-                rl.close();
-                return;
-              }
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              this.outStream.write(`\n  ${colors.red}✖ ${msg}${colors.reset}\n\n`);
-            }
-            ask();
-          });
-        };
-        rl.once('close', () => resolve());
-        ask();
-      });
     } finally {
-      process.removeListener('SIGINT', onSigInt);
+      rl.close();
       this.close();
     }
   }

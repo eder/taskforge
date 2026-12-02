@@ -15,8 +15,11 @@ import {
   OllamaCoordinatorClient,
   OpenAICoordinatorClient,
   PolicyGate,
+  V2_SLASH_MENU_ITEMS,
   belongsToWorkspace,
+  buildV2FooterPanel,
   completeSlashCommand,
+  formatV2ProgressLine,
   redactSecrets,
   resolveSafeWorkspacePath,
   writeHandoffSnapshot,
@@ -1479,5 +1482,83 @@ describe('TaskForge v2 — End-to-End AgenticShell (Non-Git Read-Only Multi-Agen
       expect(compactedHistory[0].text).toContain('[Session Summary');
       expect(compactedHistory[0].text).toContain('verified ALPHA/BETA/GAMMA');
     }
+  });
+
+  it('renders modern agent-CLI UI elements (footer status bar, animated spinner, progress formatting, boxed cards, and markdown)', async () => {
+    // 1. Progress formatting turns raw tool/status events into clean colored bullets
+    expect(plain(formatV2ProgressLine('⚙ read_file path="src/app.ts"'))).toContain('● read_file path="src/app.ts"');
+    expect(plain(formatV2ProgressLine('⚡ Starting multi-agent worktree run'))).toContain('⚡ Starting multi-agent');
+    expect(plain(formatV2ProgressLine('⚠ Warning text'))).toContain('⚠ Warning text');
+
+    // 2. Footer status panel renders idle workspace/model/cache bar AND active spinner bar
+    const idlePanel = buildV2FooterPanel({
+      cols: 100,
+      snapshot: {
+        branch: 'main',
+        model: 'gpt-5.4-mini',
+        effort: 'low',
+        autoApprove: true,
+        awaitingApproval: false,
+        totalTokens: 12_400,
+        cacheHitPct: 82,
+        apiSeverity: 'warn',
+        workerSeverity: 'ok',
+        workerDispatches: 2,
+      },
+    });
+    expect(idlePanel).toHaveLength(2);
+    const idleText = plain(idlePanel[1]);
+    expect(idleText).toContain('main');
+    expect(idleText).toContain('gpt-5.4-mini');
+    expect(idleText).toContain('⚡ auto');
+    expect(idleText).toContain('82% cache');
+    expect(idleText).toContain('sessão longa');
+
+    const busyPanel = buildV2FooterPanel({
+      cols: 100,
+      snapshot: {
+        branch: 'main',
+        model: 'gpt-5.4-mini',
+        autoApprove: false,
+        awaitingApproval: false,
+        totalTokens: 0,
+        cacheHitPct: 0,
+        apiSeverity: 'ok',
+        workerSeverity: 'ok',
+        workerDispatches: 0,
+      },
+      busy: {
+        startedAt: Date.now() - 5000,
+        frameIndex: 3,
+        activity: '⚙ read_file package.json',
+      },
+    });
+    expect(plain(busyPanel[1])).toContain('Working (5s)');
+    expect(plain(busyPanel[1])).toContain('read_file package.json');
+    expect(plain(busyPanel[1])).toContain('Ctrl+C cancel');
+
+    // 3. Slash menu catalog includes all v2 commands
+    const cmds = V2_SLASH_MENU_ITEMS.map((c) => c.cmd);
+    expect(cmds).toContain('/model');
+    expect(cmds).toContain('/effort');
+    expect(cmds).toContain('/cost');
+    expect(cmds).toContain('/recover');
+    expect(cmds).toContain('/compact');
+
+    // 4. AgenticShell renders boxed /help, /cost, /agents cards and rich markdown replies
+    const model = new ScriptedModelClient(() => ({
+      text: '## Resumo\n- Item **principal** em `src/index.ts`\n```ts\nexport const ok = true;\n```',
+      providerLabel: 'OpenAI (gpt-5.4-mini)',
+      toolCalls: [],
+    }));
+    shell = new AgenticShell({ repoRoot: dir, modelClient: model, output: new PassThrough() });
+    const helpCard = plain(await shell.handleInput('/help'));
+    expect(helpCard).toContain('╭─ ✦ TaskForge v2 Commands');
+    expect(helpCard).toContain('╰─');
+
+    const mdReply = plain(await shell.handleInput('me dê um resumo'));
+    expect(mdReply).toContain('✦ Resumo');
+    expect(mdReply).toContain('╭─ ts ');
+    expect(mdReply).toContain('export const ok = true;');
   });
 });
