@@ -228,14 +228,15 @@ export class SessionHealthMonitor {
   assessApiHealth(usage: CoordinatorSessionUsage, historyMessages: number): SessionHealthAssessment {
     const t = this.thresholds;
     const ctxTokens = usage.lastInputTokens ?? 0;
+    const activeTurns = usage.turnsSinceCompact ?? usage.modelTurns;
     const isHigh =
       ctxTokens >= t.apiHighInputTokens ||
       historyMessages >= t.apiHighHistoryMessages ||
-      usage.modelTurns >= t.apiHighTurns;
+      activeTurns >= t.apiHighTurns;
     const isWarn =
       ctxTokens >= t.apiWarnInputTokens ||
       historyMessages >= t.apiWarnHistoryMessages ||
-      usage.modelTurns >= t.apiWarnTurns;
+      activeTurns >= t.apiWarnTurns;
 
     const severity: HealthSeverity = isHigh ? 'high' : isWarn ? 'warn' : 'ok';
     if (severity === 'ok') return { severity: 'ok', side: 'api' };
@@ -245,7 +246,7 @@ export class SessionHealthMonitor {
     const details = [
       ctxTokens > 0 ? `~${fmtK(ctxTokens)} tokens/turno` : '',
       `${historyMessages} msgs`,
-      `${usage.modelTurns} chamadas`,
+      `${activeTurns} chamadas`,
       usage.inputTokens > 0 ? `cache ${cachePct}%` : '',
     ]
       .filter(Boolean)

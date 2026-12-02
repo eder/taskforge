@@ -1090,10 +1090,16 @@ export class AgenticShell {
         : `  ${colors.green}✔ Auto-approve disabled${colors.reset} ${colors.dim}(mutating tools will ask for confirmation).${colors.reset}`;
     }
     if (text === '/compact') {
-      const { removed, remaining, summarized } = await this.coordinator.smartCompactHistory(8);
+      const { removed, remaining, summarized } = await this.coordinator.smartCompactHistory(6, {
+        force: true,
+      });
       this.healthMonitor.resetApiAlerts();
       this.lastDynamicContextFields = undefined;
-      return `  ${colors.dim}Compacted history${summarized ? ' (with semantic summary)' : ''}: condensed ${removed} message(s), kept ${remaining}.${colors.reset}`;
+      if (removed > 0) {
+        this.persistSessionHistory();
+        return `  ${colors.green}✔${colors.reset} Compacted history${summarized ? ' (with semantic summary)' : ''}: condensed ${removed} message(s), kept ${remaining}.`;
+      }
+      return `  ${colors.dim}History is already compact (${remaining} message(s)).${colors.reset}`;
     }
     if (text === '/clear') {
       this.coordinator.clearHistory();

@@ -136,6 +136,8 @@ export interface ModelTurnResponse {
 
 export interface CoordinatorSessionUsage {
   modelTurns: number;
+  /** API turns executed since the latest `/compact` or `/clear` (used for live context-length health). */
+  turnsSinceCompact: number;
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;

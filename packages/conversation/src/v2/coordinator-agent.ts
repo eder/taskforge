@@ -177,6 +177,7 @@ export class CoordinatorAgent {
   private pendingTurnsSoFar = 0;
   private readonly usage: CoordinatorSessionUsage = {
     modelTurns: 0,
+    turnsSinceCompact: 0,
     inputTokens: 0,
     cachedInputTokens: 0,
     outputTokens: 0,
@@ -221,7 +222,29 @@ export class CoordinatorAgent {
     this.history.length = 0;
     this.pendingApproval = undefined;
     this.pendingTurnsSoFar = 0;
+    this.usage.modelTurns = 0;
+    this.usage.turnsSinceCompact = 0;
+    this.usage.inputTokens = 0;
+    this.usage.cachedInputTokens = 0;
+    this.usage.outputTokens = 0;
+    this.usage.totalTokens = 0;
     this.usage.lastInputTokens = 0;
+    this.usage.peakInputTokens = 0;
+  }
+
+  /**
+   * Finds a safe user-message boundary to cut history at (`1 <= cutIndex < history.length`),
+   * searching forward first and then backward so long tool-call chains never block compaction.
+   */
+  private findUserCutBoundary(keepRecent: number): number | undefined {
+    const target = Math.max(1, this.history.length - keepRecent);
+    for (let i = target; i < this.history.length; i++) {
+      if (this.history[i].role === 'user') return i;
+    }
+    for (let i = Math.min(target - 1, this.history.length - 1); i >= 1; i--) {
+      if (this.history[i].role === 'user') return i;
+    }
+    return undefined;
   }
 
   compactHistory(keepRecent = 12): { removed: number; remaining: number } {
@@ -229,15 +252,23 @@ export class CoordinatorAgent {
       return { removed: 0, remaining: this.history.length };
     }
     const prevLen = this.history.length;
-    // Always cut at a 'user' message boundary so assistant/tool pairs stay valid.
-    let cutIndex = Math.max(0, this.history.length - keepRecent);
-    while (cutIndex < this.history.length && this.history[cutIndex].role !== 'user') {
-      cutIndex++;
-    }
-    if (cutIndex === 0 || cutIndex >= this.history.length) {
+    const cutIndex = this.findUserCutBoundary(keepRecent);
+    if (cutIndex === undefined) {
+      // Single giant turn (index 0 is the only user message followed by many assistant/tool pairs):
+      // keep the opening user prompt + final assistant answer (if any) cleanly.
+      const last = this.history[this.history.length - 1];
+      if (this.history[0]?.role === 'user' && last?.role === 'assistant' && !last.toolCalls?.length && prevLen > 2) {
+        const firstUser = this.history[0];
+        this.history.length = 0;
+        this.history.push(firstUser, last);
+        this.usage.turnsSinceCompact = 0;
+        this.usage.lastInputTokens = Math.round(this.usage.lastInputTokens * (2 / prevLen));
+        return { removed: prevLen - 2, remaining: 2 };
+      }
       return { removed: 0, remaining: this.history.length };
     }
     this.history.splice(0, cutIndex);
+    this.usage.turnsSinceCompact = 0;
     if (prevLen > 0) {
       this.usage.lastInputTokens = Math.round(
         this.usage.lastInputTokens * (this.history.length / prevLen),
@@ -250,23 +281,39 @@ export class CoordinatorAgent {
    * Semantically compacts older conversation turns into a concise structured summary
    * (using an optional cheap model such as `gpt-5.4-nano`, with deterministic fallback)
    * so the coordinator keeps key decisions & file context while slashing token cost.
+   * Handles BOTH multi-turn histories AND single-turn histories with many tool calls.
    */
   async smartCompactHistory(
     keepRecent = 8,
+    options: { force?: boolean } = {},
   ): Promise<{ removed: number; remaining: number; summarized: boolean }> {
-    if (this.history.length <= keepRecent) {
-      return { removed: 0, remaining: this.history.length, summarized: false };
-    }
     const prevLen = this.history.length;
-    let cutIndex = Math.max(0, this.history.length - keepRecent);
-    while (cutIndex < this.history.length && this.history[cutIndex].role !== 'user') {
-      cutIndex++;
+    if (prevLen <= 2) {
+      return { removed: 0, remaining: prevLen, summarized: false };
     }
-    if (cutIndex === 0 || cutIndex >= this.history.length) {
-      return { removed: 0, remaining: this.history.length, summarized: false };
+    if (!options.force && prevLen <= keepRecent) {
+      return { removed: 0, remaining: prevLen, summarized: false };
     }
 
-    const removedMessages = this.history.slice(0, cutIndex);
+    const cutIndex = this.findUserCutBoundary(keepRecent);
+
+    // Case A: Multi-turn history with a later `user` boundary — summarize `0..cutIndex`, keep `cutIndex..end`.
+    // Case B: Single long turn (e.g. 1 user + 22 tool messages + final assistant reply) OR forced compact with <= keepRecent msgs —
+    // summarize the whole earlier chain and keep the final assistant reply cleanly (collapsing 24 msgs -> 2 msgs!).
+    const singleTurnCollapse = cutIndex === undefined;
+    const lastMsg = this.history[prevLen - 1];
+    const hasCleanFinalAssistant = lastMsg?.role === 'assistant' && !lastMsg.toolCalls?.length;
+
+    const removedMessages = singleTurnCollapse
+      ? hasCleanFinalAssistant
+        ? this.history.slice(0, prevLen - 1)
+        : this.history.slice(0)
+      : this.history.slice(0, cutIndex);
+
+    if (removedMessages.length === 0) {
+      return { removed: 0, remaining: prevLen, summarized: false };
+    }
+
     const transcript = formatMessagesForSummary(removedMessages);
     let summaryText: string | undefined;
     let summarizedByLlm = false;
@@ -284,25 +331,32 @@ export class CoordinatorAgent {
     if (!summaryText) {
       summaryText = buildDeterministicFallbackSummary(removedMessages);
     }
-
-    const kept = this.history.slice(cutIndex);
-    this.history.length = 0;
-    if (summaryText) {
-      this.history.push(
-        {
-          role: 'user',
-          text: `[Session Summary — earlier ${removedMessages.length} message(s) compacted to save tokens]\n${summaryText}`,
-        },
-        {
-          role: 'assistant',
-          text: 'Understood — continuing seamlessly from the compacted session summary.',
-        },
-      );
+    if (!summaryText) {
+      summaryText = `Earlier ${removedMessages.length} turn(s) completed and compacted.`;
     }
-    this.history.push(...kept);
+
+    const kept = singleTurnCollapse ? [] : this.history.slice(cutIndex);
+    this.history.length = 0;
+    this.history.push(
+      {
+        role: 'user',
+        text: `[Session Summary — earlier ${removedMessages.length} message(s) compacted to save tokens]\n${summaryText}`,
+      },
+      {
+        role: 'assistant',
+        text:
+          singleTurnCollapse && hasCleanFinalAssistant
+            ? lastMsg.text
+            : 'Understood — continuing seamlessly from the compacted session summary.',
+      },
+      ...kept,
+    );
+
+    this.usage.turnsSinceCompact = 0;
     if (prevLen > 0) {
-      this.usage.lastInputTokens = Math.round(
-        this.usage.lastInputTokens * (this.history.length / prevLen),
+      this.usage.lastInputTokens = Math.min(
+        Math.round(this.usage.lastInputTokens * (this.history.length / prevLen)),
+        this.history.length <= 4 ? 4_000 : this.usage.lastInputTokens,
       );
     }
     return {
@@ -439,6 +493,7 @@ export class CoordinatorAgent {
 
       lastProviderLabel = modelResponse.providerLabel;
       this.usage.modelTurns++;
+      this.usage.turnsSinceCompact++;
       this.usage.lastProviderLabel = lastProviderLabel;
       if (modelResponse.usage) {
         const turnInput = modelResponse.usage.inputTokens ?? 0;

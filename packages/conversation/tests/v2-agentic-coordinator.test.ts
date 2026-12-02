@@ -1561,4 +1561,56 @@ describe('TaskForge v2 — End-to-End AgenticShell (Non-Git Read-Only Multi-Agen
     expect(mdReply).toContain('╭─ ts ');
     expect(mdReply).toContain('export const ok = true;');
   });
+
+  it('compacts a single long tool-heavy turn (24 msgs, 1 user msg) and fully resets counters + alerts on /compact and /clear', async () => {
+    fs.writeFileSync(path.join(dir, 'sample.txt'), 'hello\n');
+    let toolCallsSent = 0;
+    const model = new ScriptedModelClient(() => {
+      if (toolCallsSent < 11) {
+        toolCallsSent++;
+        return {
+          text: '',
+          providerLabel: 'OpenAI (gpt-5.4-nano)',
+          toolCalls: [{ id: `tc-${toolCallsSent}`, name: 'read_file', args: { path: 'sample.txt' } }],
+          usage: { inputTokens: 10_000, cachedInputTokens: 6_000, outputTokens: 100, totalTokens: 10_100 },
+        };
+      }
+      return {
+        text: 'Concluí todas as 11 verificações com sucesso.',
+        providerLabel: 'OpenAI (gpt-5.4-nano)',
+        toolCalls: [],
+        usage: { inputTokens: 75_000, cachedInputTokens: 50_000, outputTokens: 200, totalTokens: 75_200 },
+      };
+    }, 'gpt-5.4-nano');
+
+    shell = new AgenticShell({
+      repoRoot: dir,
+      modelClient: model,
+      autoApprove: true,
+      output: new PassThrough(),
+      summarizeHistory: async () => '- Ran 11 inspections on sample.txt and verified workspace health.',
+    });
+
+    const reply = plain(await shell.handleInput('sim faça isso'));
+    expect(reply).toContain('Concluí todas as 11 verificações');
+    // 1 user + 11 (assistant + tool) + 1 final assistant = 24 messages
+    expect(shell.getCoordinator().getHistory().length).toBe(24);
+    expect(plain(await shell.handleInput('/cost'))).toContain('muito longa');
+
+    // /compact MUST actually condense the 24-message single turn down to 2 messages and restore healthy status!
+    const compactOut = plain(await shell.handleInput('/compact'));
+    expect(compactOut).toContain('condensed 23 message(s), kept 2');
+    expect(shell.getCoordinator().getHistory().length).toBe(2);
+    expect(shell.getCoordinator().getSessionUsage().turnsSinceCompact).toBe(0);
+    const costAfterCompact = plain(await shell.handleInput('/cost'));
+    expect(costAfterCompact).toContain('Coordinator (API) — ✔ saudável');
+
+    // /clear MUST zero all cumulative token counters so footer & /cost start completely fresh!
+    await shell.handleInput('/clear');
+    const usageAfterClear = shell.getCoordinator().getSessionUsage();
+    expect(usageAfterClear.totalTokens).toBe(0);
+    expect(usageAfterClear.modelTurns).toBe(0);
+    expect(usageAfterClear.inputTokens).toBe(0);
+    expect(plain(await shell.handleInput('/cost'))).toContain('Total     : 0 tokens');
+  });
 });

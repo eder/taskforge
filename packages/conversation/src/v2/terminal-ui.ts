@@ -132,11 +132,28 @@ export function buildV2FooterPanel(options: {
     parts.push(`${colors.yellow}⚠ sessão longa (/compact)${colors.reset}`);
   }
 
-  const rightHint = options.fileHint
-    ? `${colors.cyan}${options.fileHint}${colors.reset}`
-    : `${colors.darkGray}/ menu · #file · Shift+Enter${colors.reset}`;
+  const leftBar = `  ${parts.join(` ${colors.darkGray}·${colors.reset} `)}`;
+  // eslint-disable-next-line no-control-regex
+  const visualLen = (str: string) => str.replace(/\x1b\[[0-9;]*m/g, '').length;
+  const maxCols = Math.max(30, options.cols - 1);
 
-  return [divider, `  ${parts.join(` ${colors.darkGray}·${colors.reset} `)}  ${colors.darkGray}│${colors.reset}  ${rightHint}`];
+  if (options.fileHint) {
+    const right = `  ${colors.darkGray}│${colors.reset}  ${colors.cyan}${options.fileHint}${colors.reset}`;
+    if (visualLen(leftBar) + visualLen(right) <= maxCols) {
+      return [divider, `${leftBar}${right}`];
+    }
+  } else {
+    const fullHint = `  ${colors.darkGray}│${colors.reset}  ${colors.darkGray}/ menu · #file · Shift+Enter${colors.reset}`;
+    const shortHint = `  ${colors.darkGray}│${colors.reset}  ${colors.darkGray}/ menu${colors.reset}`;
+    if (visualLen(leftBar) + visualLen(fullHint) <= maxCols) {
+      return [divider, `${leftBar}${fullHint}`];
+    }
+    if (visualLen(leftBar) + visualLen(shortHint) <= maxCols) {
+      return [divider, `${leftBar}${shortHint}`];
+    }
+  }
+
+  return [divider, leftBar];
 }
 
 /**
