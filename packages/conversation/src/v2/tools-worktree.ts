@@ -31,7 +31,6 @@ import {
   type AgentRuntimeSignals,
   type AgentTelemetryProvider,
 } from '@taskforge/router';
-import { normalizeAgentAlias } from '../direct-agent-router.js';
 import type { SessionHealthMonitor } from './session-health.js';
 import type { ToolDefinition } from './types.js';
 
@@ -86,10 +85,11 @@ function mapTaskType(raw: unknown): TaskType {
 function normalizeAgentId(raw: unknown): string | undefined {
   if (typeof raw !== 'string' || !raw.trim()) return undefined;
   const cleaned = raw.trim().replace(/^@/, '').toLowerCase();
-  if (cleaned === 'google antigravity' || cleaned === 'antigravity' || cleaned === 'gemini') return 'agy';
-  if (cleaned === 'codex cli') return 'codex';
-  if (cleaned === 'claude code') return 'claude';
-  return normalizeAgentAlias(cleaned) ?? cleaned;
+  if (cleaned === 'google antigravity' || cleaned === 'antigravity' || cleaned === 'gemini' || cleaned === 'agy') return 'agy';
+  if (cleaned === 'codex cli' || cleaned === 'codex' || cleaned === 'openai-codex') return 'codex';
+  if (cleaned === 'claude code' || cleaned === 'claude') return 'claude';
+  if (cleaned === 'ollama local' || cleaned === 'ollama') return 'ollama';
+  return cleaned;
 }
 
 export function normalizeWorktreeScopeGlob(entry: string, repoRoot?: string): string {
