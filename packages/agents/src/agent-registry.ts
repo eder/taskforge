@@ -1,4 +1,5 @@
 import { AgentAdapter } from './adapter-interface.js';
+import { BaseCliAdapter } from './base-cli-adapter.js';
 import {
   ClaudeCodeAdapter,
   CodexAdapter,
@@ -38,9 +39,10 @@ async function authStatusOf(adapter: AgentAdapter): Promise<AuthStatus | undefin
 }
 
 export class AgentDetector {
-  /** For tests: forget remembered sign-in checks. */
+  /** For tests: forget remembered sign-in and binary-presence checks. */
   public static resetAuthCache(): void {
     authCache.clear();
+    BaseCliAdapter.resetDetectCache();
   }
 
   public static async detect(adapters: AgentAdapter[]): Promise<AgentDetectionReport[]> {

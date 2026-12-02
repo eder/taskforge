@@ -320,6 +320,12 @@ export interface AgentContext {
    * points"). Unlike priorContext this IS the user's instruction and is followed.
    */
   userGuidance?: string;
+  /**
+   * Optional per-task reasoning effort tier (`low` for read-only/simple tasks,
+   * `medium` for standard coding, `high` for complex/rework tasks). Explicit user
+   * config (`agents.<id>.effort`) takes precedence.
+   */
+  effort?: 'low' | 'medium' | 'high';
   environment?: Record<string, string>;
   abortSignal?: AbortSignal;
   logPath?: string;

@@ -75,6 +75,7 @@ import {
   repairRun,
 } from '@taskforge/scheduler';
 import {
+  AgenticShell,
   InteractiveShell,
   TuiDashboard,
   runDashStream,
@@ -257,11 +258,22 @@ export function createCli(): Command {
   program
     .name('tf')
     .alias('taskforge')
-    .description('TaskForge: Conversational control plane for self-organizing coding-agent teams')
+    .description('TaskForge: Agentic coordinator & multi-agent git-worktree engine')
     .version(TASKFORGE_VERSION)
     .option('--new', 'Start a fresh session: earlier runs are not offered as context to new requests', false)
-    .action(async (options: { new?: boolean }) => {
-      const shell = new InteractiveShell({ freshSession: options.new ?? false });
+    .option('-y, --yes', 'Auto-approve mutating tool calls (shell, edits, worktrees, delivery) without prompting', false)
+    .option('--auto-approve', 'Alias for --yes: skip interactive approval prompts', false)
+    .option('--legacy', 'Launch the legacy v1 InteractiveShell instead of the default v2 AgenticShell', false)
+    .action(async (options: { new?: boolean; yes?: boolean; autoApprove?: boolean; legacy?: boolean }) => {
+      if (options.legacy) {
+        const legacyShell = new InteractiveShell({ freshSession: options.new ?? false });
+        await legacyShell.start();
+        process.exit(0);
+      }
+      const shell = new AgenticShell({
+        freshSession: options.new ?? false,
+        autoApprove: Boolean(options.yes || options.autoApprove),
+      });
       await shell.start();
       process.exit(0);
     });

@@ -71,8 +71,9 @@ export class ClaudeCodeAdapter extends BaseCliAdapter {
     if (!modelChosenByUser && this.options.model) {
       insertBeforePrompt(['--model', this.options.model]);
     }
-    if (!effortChosenByUser && this.options.effort) {
-      insertBeforePrompt(['--effort', this.options.effort]);
+    const effectiveEffort = this.resolveEffectiveEffort(context);
+    if (!effortChosenByUser && effectiveEffort) {
+      insertBeforePrompt(['--effort', effectiveEffort]);
     }
     const chosenByUser = userArgs.some(
       (a) =>

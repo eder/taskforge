@@ -113,6 +113,24 @@ export const TaskForgeConfigSchema = z.object({
       fallback: 'static',
       adaptive: false,
     }),
+  coordinator: z
+    .object({
+      /** Primary brain for the v2 agentic coordinator loop (`auto` prefers OpenAI -> Gemini -> Ollama -> CLI). */
+      provider: z.enum(['auto', 'openai', 'gemini', 'ollama', 'cli']).default('auto'),
+      model: z.string().min(1).optional(),
+      /** Reasoning effort for OpenAI reasoning families (`none` | `low` | `medium` | `high`). Defaults to `low` (`none` for gpt-5.4* with tools on /chat/completions). */
+      reasoningEffort: z.enum(['none', 'low', 'medium', 'high']).default('low'),
+      apiKey: z.string().optional(),
+      baseUrl: z.string().url().optional(),
+      maxToolTurns: z.number().int().positive().default(35),
+      timeoutSeconds: z.number().int().positive().default(180),
+    })
+    .default({
+      provider: 'auto',
+      reasoningEffort: 'low',
+      maxToolTurns: 35,
+      timeoutSeconds: 180,
+    }),
   execution: z
     .object({
       maxParallelTasks: z.number().int().positive().default(3),
@@ -421,6 +439,8 @@ export function getGlobalStateDatabasePath(): string {
 
 export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
+export const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 
 /** Validate an explicitly trusted API endpoint before forwarding bearer credentials. */
 export function normalizeOpenAIBaseUrl(raw: string): string {
@@ -492,6 +512,59 @@ export function resolveOpenAIApiKey(config?: TaskForgeConfig): string | undefine
     return process.env.OPENAI_API_KEY.trim();
   }
   return undefined;
+}
+
+export function resolveGeminiBaseUrl(config?: TaskForgeConfig): string {
+  if (process.env.TASKFORGE_GEMINI_BASE_URL?.trim()) {
+    return normalizeOpenAIBaseUrl(process.env.TASKFORGE_GEMINI_BASE_URL.trim());
+  }
+  if (
+    config?.coordinator?.baseUrl?.trim() &&
+    (config.coordinator.provider === 'gemini' || config.coordinator.provider === 'auto')
+  ) {
+    return normalizeOpenAIBaseUrl(config.coordinator.baseUrl.trim());
+  }
+  return DEFAULT_GEMINI_BASE_URL;
+}
+
+export function resolveGeminiApiKey(config?: TaskForgeConfig): string | undefined {
+  if (process.env.TASKFORGE_GEMINI_API_KEY?.trim()) {
+    return process.env.TASKFORGE_GEMINI_API_KEY.trim();
+  }
+  if (
+    config?.coordinator?.apiKey?.trim() &&
+    (config.coordinator.provider === 'gemini' || config.coordinator.provider === 'auto')
+  ) {
+    return config.coordinator.apiKey.trim();
+  }
+  // Never forward global Gemini keys to a custom gateway URL.
+  if (resolveGeminiBaseUrl(config) !== DEFAULT_GEMINI_BASE_URL) return undefined;
+  if (process.env.GEMINI_API_KEY?.trim()) {
+    return process.env.GEMINI_API_KEY.trim();
+  }
+  if (process.env.GOOGLE_API_KEY?.trim()) {
+    return process.env.GOOGLE_API_KEY.trim();
+  }
+  return undefined;
+}
+
+export function resolveCoordinatorModel(
+  provider: 'gemini' | 'openai' | 'ollama',
+  config?: TaskForgeConfig,
+): string {
+  const configured = config?.coordinator?.model?.trim();
+  if (configured) return configured;
+  if (provider === 'gemini') {
+    return process.env.TASKFORGE_GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+  }
+  if (provider === 'ollama') {
+    return (
+      process.env.TASKFORGE_OLLAMA_MODEL?.trim() ||
+      config?.agents?.ollama?.model?.trim() ||
+      'qwen2.5-coder:latest'
+    );
+  }
+  return resolveRouterModel(config);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

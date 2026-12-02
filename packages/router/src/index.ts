@@ -6,3 +6,4 @@ export * from './agent-selector.js';
 export * from './quality-guard.js';
 
 export * from './agent-fit.js';
+export * from './smart-agent-router.js';

@@ -301,20 +301,38 @@ export class ConversationalIntentClassifier {
     const trimmed = text.trim();
     if (!trimmed || trimmed.length > 240) return undefined;
 
+    const actionDescription =
+      pending.kind === 'pr'
+        ? 'Pull Request creation'
+        : pending.kind === 'init'
+          ? 'Git repository initialization (`git init`)'
+          : 'Git commit';
+    const customOptionLine =
+      pending.kind === 'init'
+        ? 'The user can confirm, cancel, or send an unrelated message ("custom_text").'
+        : `The user can either confirm, cancel, or type a custom ${pending.kind === 'pr' ? 'PR title' : 'commit message'}.`;
+
     const systemPrompt = [
       'You classify a user reply (in ANY language) to a Git confirmation prompt.',
-      `The prompt is waiting to confirm a ${pending.kind === 'pr' ? 'Pull Request creation' : 'Git commit'}. The user can either confirm, cancel, or type a custom ${pending.kind === 'pr' ? 'PR title' : 'commit message'}.`,
+      `The prompt is waiting to confirm a ${actionDescription}. ${customOptionLine}`,
       'Return ONLY valid JSON matching the schema:',
-      '- "confirm": the user approves proceeding with the proposed title/message (e.g. "go ahead", "manda ver", "pode subir", "siga", "dale", "ship it", "looks good").',
+      '- "confirm": the user approves proceeding with the proposed action (e.g. "go ahead", "manda ver", "pode rodar", "pode subir", "siga", "dale", "ship it", "looks good").',
       '- "cancel": the user cancels/aborts the git action (e.g. "never mind", "esquece", "cancela", "stop", "mejor no").',
-      '- "custom_text": the user typed a replacement commit message or PR title (e.g. "fix: handle null token", "Update README installation steps").',
+      pending.kind === 'init'
+        ? '- "custom_text": the user sent a different/unrelated request instead of confirming or cancelling.'
+        : '- "custom_text": the user typed a replacement commit message or PR title (e.g. "fix: handle null token", "Update README installation steps").',
     ].join('\n');
 
     const raw = await this.classify(
       systemPrompt,
       JSON.stringify({
         pendingAction: pending.kind,
-        proposedText: pending.kind === 'pr' ? pending.title : pending.message,
+        proposedText:
+          pending.kind === 'pr'
+            ? pending.title
+            : pending.kind === 'init'
+              ? `git init (${pending.repoRoot})`
+              : pending.message,
         userMessage: trimmed,
       }),
       DIRECT_GIT_CONFIRM_SCHEMA,

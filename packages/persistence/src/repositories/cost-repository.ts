@@ -189,4 +189,53 @@ export class CostRepository {
       totalPlannedEstimatedTokens: row?.total_planned ?? 0,
     };
   }
+
+  /**
+   * Aggregates token, dispatch, and cost footprint per agent over a recent sliding
+   * window (default 4 hours) so the Smart Agent Router can balance load proactively
+   * before any single provider exhausts its quota.
+   */
+  getRecentUsageByAgent(windowMs = 4 * 3_600_000): Array<{
+    agentId: string;
+    dispatches: number;
+    totalTokens: number;
+    cachedInputTokens: number;
+    effectiveTokens: number;
+    totalCostUsd: number;
+  }> {
+    const cutoffIso = new Date(Date.now() - Math.max(60_000, windowMs)).toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT
+          agent_id,
+          COUNT(*) as dispatches,
+          COALESCE(SUM(CASE WHEN total_tokens > 0 THEN total_tokens ELSE input_tokens + output_tokens END), 0) as total_tokens,
+          COALESCE(SUM(cached_input_tokens), 0) as cached_tokens,
+          COALESCE(SUM(estimated_cost_usd), 0.0) as total_cost
+        FROM cost_tracking
+        WHERE created_at >= ?
+        GROUP BY agent_id`,
+      )
+      .all(cutoffIso) as Array<{
+      agent_id: string;
+      dispatches: number;
+      total_tokens: number;
+      cached_tokens: number;
+      total_cost: number;
+    }>;
+
+    return rows.map((r) => {
+      const total = Number(r.total_tokens) || 0;
+      const cached = Number(r.cached_tokens) || 0;
+      const fresh = Math.max(0, total - cached);
+      return {
+        agentId: r.agent_id,
+        dispatches: Number(r.dispatches) || 0,
+        totalTokens: total,
+        cachedInputTokens: cached,
+        effectiveTokens: fresh + Math.round(cached * 0.1),
+        totalCostUsd: Number(r.total_cost) || 0,
+      };
+    });
+  }
 }
