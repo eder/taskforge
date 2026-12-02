@@ -1,0 +1,943 @@
+import { randomUUID } from 'node:crypto';
+import {
+  DEFAULT_OLLAMA_BASE_URL,
+  resolveCoordinatorModel,
+  resolveGeminiApiKey,
+  resolveGeminiBaseUrl,
+  resolveOpenAIApiKey,
+  resolveOpenAIBaseUrl,
+  type TaskForgeConfig,
+} from '@taskforge/shared';
+import { AgentQuotaTracker, type AgentRegistry } from '@taskforge/agents';
+import type {
+  CoordinatorMessage,
+  CoordinatorModelClient,
+  ModelTurnRequest,
+  ModelTurnResponse,
+  ReasoningEffort,
+  ToolCall,
+  ToolDefinition,
+  ToolJsonSchemaProperty,
+} from './types.js';
+
+export type FetchLike = typeof fetch;
+
+function withTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`Coordinator model timed out after ${timeoutMs}ms`)), timeoutMs);
+  const onAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
+function toGeminiSchema(prop: ToolJsonSchemaProperty): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    type: prop.type.toUpperCase(),
+  };
+  if (prop.description) out.description = prop.description;
+  if (prop.enum && prop.enum.length > 0) out.enum = prop.enum;
+  if (prop.type === 'array' && prop.items) {
+    out.items = toGeminiSchema(prop.items);
+  }
+  if (prop.type === 'object' && prop.properties) {
+    const mapped: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(prop.properties)) {
+      mapped[key] = toGeminiSchema(val);
+    }
+    out.properties = mapped;
+    if (prop.required && prop.required.length > 0) {
+      out.required = prop.required;
+    }
+  }
+  return out;
+}
+
+function toGeminiToolDeclaration(tool: ToolDefinition): Record<string, unknown> {
+  const properties: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(tool.parameters.properties)) {
+    properties[key] = toGeminiSchema(val);
+  }
+  return {
+    name: tool.name,
+    description: tool.description,
+    parameters: {
+      type: 'OBJECT',
+      properties,
+      ...(tool.parameters.required && tool.parameters.required.length > 0
+        ? { required: tool.parameters.required }
+        : {}),
+    },
+  };
+}
+
+function toGeminiContents(messages: readonly CoordinatorMessage[]): Array<Record<string, unknown>> {
+  const contents: Array<Record<string, unknown>> = [];
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      contents.push({
+        role: 'user',
+        parts: [{ text: msg.text }],
+      });
+    } else if (msg.role === 'assistant') {
+      const parts: Array<Record<string, unknown>> = [];
+      if (msg.text.trim()) {
+        parts.push({ text: msg.text });
+      }
+      if (msg.toolCalls && msg.toolCalls.length > 0) {
+        for (const call of msg.toolCalls) {
+          const part: Record<string, unknown> = {
+            functionCall: {
+              name: call.name,
+              args: call.args,
+            },
+          };
+          if (call.providerMeta?.thoughtSignature) {
+            part.thoughtSignature = call.providerMeta.thoughtSignature;
+          }
+          parts.push(part);
+        }
+      }
+      if (parts.length > 0) {
+        contents.push({ role: 'model', parts });
+      }
+    } else if (msg.role === 'tool') {
+      const parts = msg.results.map((r) => ({
+        functionResponse: {
+          name: r.name,
+          response: {
+            ok: r.ok,
+            output: r.output,
+          },
+        },
+      }));
+      if (parts.length > 0) {
+        contents.push({ role: 'user', parts });
+      }
+    }
+  }
+  return contents;
+}
+
+interface GeminiResponsePayload {
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{
+        text?: string;
+        thought?: boolean;
+        thoughtSignature?: string;
+        functionCall?: {
+          name?: string;
+          args?: Record<string, unknown>;
+        };
+      }>;
+    };
+  }>;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    cachedContentTokenCount?: number;
+    candidatesTokenCount?: number;
+    totalTokenCount?: number;
+  };
+}
+
+/**
+ * Primary v2 Coordinator brain using Google Gemini native function-calling REST API.
+ */
+export class GeminiCoordinatorClient implements CoordinatorModelClient {
+  readonly id = 'gemini';
+  private readonly fetchFn: FetchLike;
+
+  constructor(
+    private readonly options: {
+      apiKey: string;
+      model: string;
+      baseUrl: string;
+      timeoutMs?: number;
+      fetchFn?: FetchLike;
+    },
+  ) {
+    this.fetchFn = options.fetchFn ?? fetch;
+  }
+
+  async describe() {
+    return {
+      provider: 'Gemini',
+      model: this.options.model,
+      ready: Boolean(this.options.apiKey),
+    };
+  }
+
+  async generateTurn(request: ModelTurnRequest): Promise<ModelTurnResponse> {
+    const url = `${this.options.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(this.options.model)}:generateContent`;
+    const body: Record<string, unknown> = {
+      systemInstruction: {
+        parts: [{ text: request.systemPrompt }],
+      },
+      contents: toGeminiContents(request.messages),
+      generationConfig: {
+        temperature: 0.2,
+      },
+    };
+    if (request.tools.length > 0) {
+      body.tools = [
+        {
+          functionDeclarations: request.tools.map(toGeminiToolDeclaration),
+        },
+      ];
+      body.toolConfig = {
+        functionCallingConfig: {
+          mode: 'AUTO',
+        },
+      };
+    }
+
+    const { signal, cleanup } = withTimeoutSignal(this.options.timeoutMs ?? 60_000, request.abortSignal);
+    try {
+      const response = await this.fetchFn(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': this.options.apiKey,
+        },
+        body: JSON.stringify(body),
+        signal,
+      });
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        throw new Error(`Gemini API HTTP ${response.status}: ${errText.slice(0, 300)}`);
+      }
+      const data = (await response.json()) as GeminiResponsePayload;
+      const parts = data.candidates?.[0]?.content?.parts ?? [];
+      const textChunks: string[] = [];
+      const toolCalls: ToolCall[] = [];
+
+      for (const part of parts) {
+        if (part.thought) continue;
+        if (typeof part.text === 'string' && part.text.length > 0) {
+          textChunks.push(part.text);
+        }
+        if (part.functionCall?.name) {
+          toolCalls.push({
+            id: `call-${randomUUID().slice(0, 8)}`,
+            name: part.functionCall.name,
+            args:
+              part.functionCall.args && typeof part.functionCall.args === 'object'
+                ? part.functionCall.args
+                : {},
+            ...(part.thoughtSignature ? { providerMeta: { thoughtSignature: part.thoughtSignature } } : {}),
+          });
+        }
+      }
+
+      return {
+        text: textChunks.join('').trim(),
+        toolCalls,
+        providerLabel: `Gemini (${this.options.model})`,
+        usage: data.usageMetadata
+          ? {
+              inputTokens: data.usageMetadata.promptTokenCount,
+              cachedInputTokens: data.usageMetadata.cachedContentTokenCount,
+              outputTokens: data.usageMetadata.candidatesTokenCount,
+              totalTokens: data.usageMetadata.totalTokenCount,
+            }
+          : undefined,
+      };
+    } finally {
+      cleanup();
+    }
+  }
+}
+
+function toOpenAIMessages(
+  systemPrompt: string,
+  messages: readonly CoordinatorMessage[],
+): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [{ role: 'system', content: systemPrompt }];
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      out.push({ role: 'user', content: msg.text });
+    } else if (msg.role === 'assistant') {
+      const entry: Record<string, unknown> = {
+        role: 'assistant',
+        content: msg.text || null,
+      };
+      if (msg.toolCalls && msg.toolCalls.length > 0) {
+        entry.tool_calls = msg.toolCalls.map((call) => ({
+          id: call.id,
+          type: 'function',
+          function: {
+            name: call.name,
+            arguments: JSON.stringify(call.args),
+          },
+        }));
+      }
+      out.push(entry);
+    } else if (msg.role === 'tool') {
+      for (const r of msg.results) {
+        out.push({
+          role: 'tool',
+          tool_call_id: r.toolCallId,
+          content: JSON.stringify({ ok: r.ok, output: r.output }),
+        });
+      }
+    }
+  }
+  return out;
+}
+
+function toOpenAITools(tools: readonly ToolDefinition[]): Array<Record<string, unknown>> {
+  return tools.map((tool) => ({
+    type: 'function',
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+    },
+  }));
+}
+
+function safeParseArgs(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+interface OpenAIChatPayload {
+  choices?: Array<{
+    message?: {
+      content?: string | null;
+      tool_calls?: Array<{
+        id?: string;
+        function?: {
+          name?: string;
+          arguments?: string;
+        };
+      }>;
+    };
+  }>;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    total_tokens?: number;
+    prompt_tokens_details?: {
+      cached_tokens?: number;
+    };
+  };
+}
+
+function isReasoningModel(model: string): boolean {
+  return /^(?:o1|o3|o4|gpt-5)(?:$|-|\.)/i.test(model.trim());
+}
+
+/**
+ * OpenAI `/v1/chat/completions` rejects non-`none` `reasoning_effort` combined with function `tools`
+ * on the `gpt-5.4+` family (requiring either `reasoning_effort: "none"` or the Responses API).
+ */
+function supportsReasoningEffortWithChatTools(model: string): boolean {
+  const m = model.trim().toLowerCase();
+  if (!isReasoningModel(m)) return false;
+  if (/^gpt-5\.(?:[4-9]|[1-9]\d)/i.test(m)) return false;
+  return true;
+}
+
+function supportsCustomTemperature(model: string): boolean {
+  return !isReasoningModel(model);
+}
+
+/**
+ * OpenAI-compatible coordinator client (primary default when OPENAI_API_KEY is configured).
+ * Automatically omits `temperature` for reasoning families (`gpt-5*`, `o1*`, `o3*`, `o4*`),
+ * sends `reasoning_effort` where supported (with automatic self-healing retry if an endpoint
+ * rejects `reasoning_effort` alongside function tools), and forwards `prompt_cache_key` for
+ * high automatic prompt-cache hit rates.
+ */
+export class OpenAICoordinatorClient implements CoordinatorModelClient {
+  readonly id = 'openai';
+  private readonly fetchFn: FetchLike;
+  private model: string;
+  private reasoningEffort: ReasoningEffort;
+  private readonly modelsWithoutToolReasoning = new Set<string>();
+
+  constructor(
+    private readonly options: {
+      apiKey: string;
+      model: string;
+      baseUrl: string;
+      reasoningEffort?: ReasoningEffort;
+      timeoutMs?: number;
+      fetchFn?: FetchLike;
+    },
+  ) {
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.model = options.model;
+    this.reasoningEffort = options.reasoningEffort ?? 'low';
+  }
+
+  setModel(model: string): void {
+    this.model = model.trim();
+  }
+
+  setReasoningEffort(effort: ReasoningEffort): void {
+    this.reasoningEffort = effort;
+  }
+
+  getReasoningEffort(): ReasoningEffort {
+    return this.reasoningEffort;
+  }
+
+  async describe() {
+    return {
+      provider: 'OpenAI',
+      model: this.model,
+      ready: Boolean(this.options.apiKey),
+      ...(isReasoningModel(this.model) ? { detail: `effort=${this.reasoningEffort}` } : {}),
+    };
+  }
+
+  private buildRequestBody(request: ModelTurnRequest, includeReasoning: boolean): Record<string, unknown> {
+    const effectiveEffort = request.reasoningEffort ?? this.reasoningEffort;
+    const isOpenAIEndpoint = this.options.baseUrl.includes('api.openai.com');
+    const hasTools = request.tools.length > 0;
+
+    let effortToSend: ReasoningEffort | undefined;
+    if (includeReasoning && isReasoningModel(this.model) && isOpenAIEndpoint) {
+      if (!hasTools) {
+        effortToSend = effectiveEffort;
+      } else if (
+        !this.modelsWithoutToolReasoning.has(this.model) &&
+        supportsReasoningEffortWithChatTools(this.model)
+      ) {
+        effortToSend = effectiveEffort;
+      } else {
+        // gpt-5.4+ on /chat/completions with tools only allows `reasoning_effort: "none"` (fastest & zero hidden reasoning tokens).
+        effortToSend = 'none';
+      }
+    }
+
+    const body: Record<string, unknown> = {
+      model: this.model,
+      messages: toOpenAIMessages(request.systemPrompt, request.messages),
+      ...(supportsCustomTemperature(this.model) ? { temperature: 0.2 } : {}),
+      ...(effortToSend ? { reasoning_effort: effortToSend } : {}),
+      ...(request.cacheKey && isOpenAIEndpoint ? { prompt_cache_key: request.cacheKey } : {}),
+    };
+    if (hasTools) {
+      body.tools = toOpenAITools(request.tools);
+      body.tool_choice = 'auto';
+    }
+    return body;
+  }
+
+  async generateTurn(request: ModelTurnRequest): Promise<ModelTurnResponse> {
+    const url = `${this.options.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+    const { signal, cleanup } = withTimeoutSignal(this.options.timeoutMs ?? 180_000, request.abortSignal);
+    try {
+      const send = async (body: Record<string, unknown>) =>
+        this.fetchFn(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.options.apiKey}`,
+          },
+          body: JSON.stringify(body),
+          signal,
+        });
+
+      let body = this.buildRequestBody(request, true);
+      let response = await send(body);
+      if (!response.ok && response.status === 400 && 'reasoning_effort' in body) {
+        const errText = await response.text().catch(() => '');
+        if (/reasoning_effort/i.test(errText)) {
+          if (request.tools.length > 0) {
+            this.modelsWithoutToolReasoning.add(this.model);
+          }
+          body = this.buildRequestBody(request, false);
+          response = await send(body);
+        } else {
+          throw new Error(`OpenAI API HTTP ${response.status}: ${errText.slice(0, 300)}`);
+        }
+      }
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        throw new Error(`OpenAI API HTTP ${response.status}: ${errText.slice(0, 300)}`);
+      }
+      const data = (await response.json()) as OpenAIChatPayload;
+      const msg = data.choices?.[0]?.message;
+      const toolCalls: ToolCall[] = (msg?.tool_calls ?? [])
+        .filter((tc) => Boolean(tc.function?.name))
+        .map((tc) => ({
+          id: tc.id || `call-${randomUUID().slice(0, 8)}`,
+          name: tc.function!.name!,
+          args: safeParseArgs(tc.function?.arguments),
+        }));
+
+      return {
+        text: (msg?.content ?? '').trim(),
+        toolCalls,
+        providerLabel: `OpenAI (${this.model})`,
+        usage: data.usage
+          ? {
+              inputTokens: data.usage.prompt_tokens,
+              cachedInputTokens: data.usage.prompt_tokens_details?.cached_tokens,
+              outputTokens: data.usage.completion_tokens,
+              totalTokens: data.usage.total_tokens,
+            }
+          : undefined,
+      };
+    } finally {
+      cleanup();
+    }
+  }
+}
+
+interface OllamaChatPayload {
+  message?: {
+    content?: string;
+    tool_calls?: Array<{
+      function?: {
+        name?: string;
+        arguments?: Record<string, unknown> | string;
+      };
+    }>;
+  };
+  prompt_eval_count?: number;
+  eval_count?: number;
+}
+
+/**
+ * Local Ollama coordinator client (`/api/chat` with native tool calling).
+ */
+export class OllamaCoordinatorClient implements CoordinatorModelClient {
+  readonly id = 'ollama';
+  private readonly fetchFn: FetchLike;
+  private availabilityCache?: { available: boolean; checkedAt: number };
+
+  constructor(
+    private readonly options: {
+      model: string;
+      baseUrl?: string;
+      timeoutMs?: number;
+      fetchFn?: FetchLike;
+    },
+  ) {
+    this.fetchFn = options.fetchFn ?? fetch;
+  }
+
+  private get baseUrl(): string {
+    return (this.options.baseUrl || process.env.OLLAMA_HOST || DEFAULT_OLLAMA_BASE_URL).replace(/\/+$/, '');
+  }
+
+  async isAvailable(): Promise<boolean> {
+    if (this.availabilityCache && Date.now() - this.availabilityCache.checkedAt < 30_000) {
+      return this.availabilityCache.available;
+    }
+    const { signal, cleanup } = withTimeoutSignal(1_500);
+    try {
+      const res = await this.fetchFn(`${this.baseUrl}/api/tags`, { method: 'GET', signal });
+      const ok = res.ok;
+      this.availabilityCache = { available: ok, checkedAt: Date.now() };
+      return ok;
+    } catch {
+      this.availabilityCache = { available: false, checkedAt: Date.now() };
+      return false;
+    } finally {
+      cleanup();
+    }
+  }
+
+  async describe() {
+    const ready = await this.isAvailable();
+    return {
+      provider: 'Ollama',
+      model: this.options.model,
+      ready,
+      detail: ready ? 'local' : 'not reachable',
+    };
+  }
+
+  async generateTurn(request: ModelTurnRequest): Promise<ModelTurnResponse> {
+    const messages: Array<Record<string, unknown>> = [{ role: 'system', content: request.systemPrompt }];
+    for (const msg of request.messages) {
+      if (msg.role === 'user') {
+        messages.push({ role: 'user', content: msg.text });
+      } else if (msg.role === 'assistant') {
+        messages.push({
+          role: 'assistant',
+          content: msg.text || '',
+          ...(msg.toolCalls && msg.toolCalls.length > 0
+            ? {
+                tool_calls: msg.toolCalls.map((call) => ({
+                  function: { name: call.name, arguments: call.args },
+                })),
+              }
+            : {}),
+        });
+      } else if (msg.role === 'tool') {
+        for (const r of msg.results) {
+          messages.push({
+            role: 'tool',
+            content: JSON.stringify({ ok: r.ok, name: r.name, output: r.output }),
+          });
+        }
+      }
+    }
+
+    const { signal, cleanup } = withTimeoutSignal(this.options.timeoutMs ?? 90_000, request.abortSignal);
+    try {
+      const response = await this.fetchFn(`${this.baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: this.options.model,
+          stream: false,
+          messages,
+          ...(request.tools.length > 0 ? { tools: toOpenAITools(request.tools) } : {}),
+        }),
+        signal,
+      });
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        throw new Error(`Ollama API HTTP ${response.status}: ${errText.slice(0, 300)}`);
+      }
+      const data = (await response.json()) as OllamaChatPayload;
+      const toolCalls: ToolCall[] = (data.message?.tool_calls ?? [])
+        .filter((tc) => Boolean(tc.function?.name))
+        .map((tc) => ({
+          id: `call-${randomUUID().slice(0, 8)}`,
+          name: tc.function!.name!,
+          args: safeParseArgs(tc.function?.arguments),
+        }));
+
+      return {
+        text: (data.message?.content ?? '').trim(),
+        toolCalls,
+        providerLabel: `Ollama (${this.options.model})`,
+        usage: {
+          inputTokens: data.prompt_eval_count,
+          outputTokens: data.eval_count,
+          totalTokens:
+            data.prompt_eval_count !== undefined && data.eval_count !== undefined
+              ? data.prompt_eval_count + data.eval_count
+              : undefined,
+        },
+      };
+    } finally {
+      cleanup();
+    }
+  }
+}
+
+const CLI_COORDINATOR_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    message: { type: 'string' },
+    toolCalls: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          argsJson: { type: 'string' },
+        },
+        required: ['name', 'argsJson'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['message', 'toolCalls'],
+  additionalProperties: false,
+};
+
+const CLI_PREFERENCE = ['claude', 'codex', 'agy', 'ollama'];
+
+/**
+ * Fallback coordinator backed by the user's already-authenticated coding CLI
+ * (`claude` / `codex` / `agy`) when no HTTP API key or local Ollama is configured.
+ * Uses read-only `structuredQuery` so the CLI only proposes tool calls while
+ * TaskForge's deterministic PolicyGate controls every execution.
+ */
+export class CliFallbackCoordinatorClient implements CoordinatorModelClient {
+  readonly id = 'cli';
+
+  constructor(
+    private readonly options: {
+      agentRegistry: AgentRegistry;
+      repoRoot: string;
+      timeoutMs?: number;
+    },
+  ) {}
+
+  private async pickReadyAgent() {
+    const quota = AgentQuotaTracker.getInstance();
+    const candidates = this.options.agentRegistry
+      .list()
+      .filter((a) => quota.isAvailable(a.id))
+      .sort((a, b) => {
+        const ia = CLI_PREFERENCE.indexOf(a.id);
+        const ib = CLI_PREFERENCE.indexOf(b.id);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      });
+
+    // Prefer agents supporting structuredQuery first.
+    for (const agent of candidates) {
+      if (typeof agent.structuredQuery === 'function' && (await agent.detect())) {
+        return agent;
+      }
+    }
+    return undefined;
+  }
+
+  async describe() {
+    const agent = await this.pickReadyAgent();
+    return {
+      provider: 'CLI fallback',
+      model: agent ? `${agent.name} (${agent.id})` : 'none',
+      ready: Boolean(agent),
+      detail: agent ? 'authenticated local CLI' : 'no structured CLI detected',
+    };
+  }
+
+  async generateTurn(request: ModelTurnRequest): Promise<ModelTurnResponse> {
+    const agent = await this.pickReadyAgent();
+    if (!agent || typeof agent.structuredQuery !== 'function') {
+      throw new Error(
+        'No coordinator model is available. Set GEMINI_API_KEY (recommended), OPENAI_API_KEY, start Ollama, or authenticate Claude/Codex CLI.',
+      );
+    }
+
+    const toolCatalog = request.tools
+      .map((t) => `- ${t.name}: ${t.description}\n  parameters: ${JSON.stringify(t.parameters)}`)
+      .join('\n');
+
+    const transcript = request.messages
+      .map((m) => {
+        if (m.role === 'user') return `USER:\n${m.text}`;
+        if (m.role === 'assistant') {
+          const calls = m.toolCalls?.length
+            ? `\nTOOL_CALLS: ${JSON.stringify(m.toolCalls.map((c) => ({ name: c.name, args: c.args })))}`
+            : '';
+          return `ASSISTANT:\n${m.text}${calls}`;
+        }
+        return `TOOL_RESULTS:\n${JSON.stringify(m.results.map((r) => ({ name: r.name, ok: r.ok, output: r.output.slice(0, 4000) })))}`;
+      })
+      .join('\n\n');
+
+    const prompt = [
+      request.systemPrompt,
+      '',
+      'AVAILABLE TOOLS (EXECUTED BY TASKFORGE HOST WITH FULL READ/WRITE/SHELL ACCESS):',
+      toolCatalog,
+      '',
+      'CONVERSATION SO FAR:',
+      transcript,
+      '',
+      'CRITICAL PROTOCOL:',
+      '- You are the planning brain outputting a JSON object: { "message": "<reply or empty string if calling tools>", "toolCalls": [{ "name": "<toolName>", "argsJson": "<JSON object string>" }] }.',
+      '- Even if your own CLI sandbox is read-only, the TaskForge host HAS full write and shell execution access and WILL execute any `write_file`, `run_shell`, `deliver_work`, or `dispatch_worktree_tasks` calls you include in `toolCalls`.',
+      '- NEVER refuse a task by saying "read-only environment" or "ambiente de somente leitura" — instead emit the appropriate `write_file` / `run_shell` toolCalls so TaskForge executes them.',
+    ].join('\n');
+
+    const result = await agent.structuredQuery({
+      prompt,
+      schema: CLI_COORDINATOR_SCHEMA,
+      cwd: this.options.repoRoot,
+      timeoutMs: this.options.timeoutMs ?? 90_000,
+    });
+
+    const payload = (result.value && typeof result.value === 'object'
+      ? result.value
+      : {}) as { message?: unknown; toolCalls?: unknown };
+
+    const rawCalls = Array.isArray(payload.toolCalls) ? payload.toolCalls : [];
+    const toolCalls: ToolCall[] = [];
+    for (const item of rawCalls) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as { name?: unknown; argsJson?: unknown };
+      if (typeof rec.name !== 'string' || !rec.name.trim()) continue;
+      toolCalls.push({
+        id: `call-${randomUUID().slice(0, 8)}`,
+        name: rec.name.trim(),
+        args: safeParseArgs(rec.argsJson),
+      });
+    }
+
+    return {
+      text: typeof payload.message === 'string' ? payload.message.trim() : '',
+      toolCalls,
+      providerLabel: `CLI fallback (${agent.name})`,
+      usage: result.tokens !== undefined ? { totalTokens: result.tokens } : undefined,
+    };
+  }
+}
+
+export interface AutoCoordinatorOptions {
+  config: TaskForgeConfig;
+  agentRegistry: AgentRegistry;
+  repoRoot: string;
+  fetchFn?: FetchLike;
+  onFailover?: (message: string) => void;
+}
+
+/**
+ * Resolves the Coordinator brain according to ADR-1 & ADR-2:
+ *   OpenAI (primary) -> Gemini (if key set) -> Ollama (local) -> Authenticated CLI fallback.
+ * If an explicit `coordinator.provider` is configured, honors it first.
+ */
+export class AutoCoordinatorClient implements CoordinatorModelClient {
+  readonly id = 'auto';
+  private readonly gemini?: GeminiCoordinatorClient;
+  private readonly openai?: OpenAICoordinatorClient;
+  private readonly ollama: OllamaCoordinatorClient;
+  private readonly cli: CliFallbackCoordinatorClient;
+  private readonly preferredProvider: TaskForgeConfig['coordinator']['provider'];
+  private readonly onFailover?: (message: string) => void;
+
+  constructor(options: AutoCoordinatorOptions) {
+    const { config, agentRegistry, repoRoot, fetchFn, onFailover } = options;
+    const timeoutMs = (config.coordinator?.timeoutSeconds ?? 180) * 1000;
+    this.preferredProvider = config.coordinator?.provider ?? 'auto';
+    this.onFailover = onFailover;
+
+    const geminiKey = resolveGeminiApiKey(config);
+    if (geminiKey) {
+      this.gemini = new GeminiCoordinatorClient({
+        apiKey: geminiKey,
+        model: resolveCoordinatorModel('gemini', config),
+        baseUrl: resolveGeminiBaseUrl(config),
+        timeoutMs,
+        fetchFn,
+      });
+    }
+
+    const openAiKey =
+      config.router?.provider === 'ollama' ? undefined : resolveOpenAIApiKey(config);
+    if (openAiKey) {
+      this.openai = new OpenAICoordinatorClient({
+        apiKey: openAiKey,
+        model: resolveCoordinatorModel('openai', config),
+        baseUrl: resolveOpenAIBaseUrl(config),
+        reasoningEffort: config.coordinator?.reasoningEffort ?? 'low',
+        timeoutMs,
+        fetchFn,
+      });
+    }
+
+    this.ollama = new OllamaCoordinatorClient({
+      model: resolveCoordinatorModel('ollama', config),
+      timeoutMs: Math.max(timeoutMs, 90_000),
+      fetchFn,
+    });
+
+    this.cli = new CliFallbackCoordinatorClient({
+      agentRegistry,
+      repoRoot,
+      timeoutMs: Math.max(timeoutMs, 90_000),
+    });
+  }
+
+  private async orderedClients(): Promise<CoordinatorModelClient[]> {
+    const list: CoordinatorModelClient[] = [];
+    const add = (c?: CoordinatorModelClient) => {
+      if (c && !list.includes(c)) list.push(c);
+    };
+
+    if (this.preferredProvider === 'openai') add(this.openai);
+    else if (this.preferredProvider === 'gemini') add(this.gemini);
+    else if (this.preferredProvider === 'ollama') {
+      if (await this.ollama.isAvailable()) add(this.ollama);
+    } else if (this.preferredProvider === 'cli') {
+      add(this.cli);
+    }
+
+    // Default ADR-1 / ADR-2 failover chain: OpenAI -> Gemini -> Ollama -> CLI
+    add(this.openai);
+    add(this.gemini);
+    if (await this.ollama.isAvailable()) {
+      add(this.ollama);
+    }
+    add(this.cli);
+    return list;
+  }
+
+  setModel(model: string): void {
+    const trimmed = model.trim();
+    if (!trimmed) return;
+    if (this.openai && (/^(?:gpt-|o1|o3|o4)/i.test(trimmed) || this.preferredProvider === 'openai' || this.preferredProvider === 'auto')) {
+      this.openai.setModel(trimmed);
+    }
+  }
+
+  setReasoningEffort(effort: ReasoningEffort): void {
+    this.openai?.setReasoningEffort(effort);
+  }
+
+  getReasoningEffort(): ReasoningEffort | undefined {
+    return this.openai?.getReasoningEffort();
+  }
+
+  async describe(): Promise<{ provider: string; model: string; ready: boolean; detail?: string }> {
+    const clients = await this.orderedClients();
+    for (const client of clients) {
+      const info = await client.describe();
+      if (info.ready) return info;
+    }
+    return {
+      provider: 'OpenAI',
+      model: 'unconfigured',
+      ready: false,
+      detail: 'set OPENAI_API_KEY (or GEMINI_API_KEY / start Ollama / authenticate Claude or Codex CLI)',
+    };
+  }
+
+  async generateTurn(request: ModelTurnRequest): Promise<ModelTurnResponse> {
+    const clients = await this.orderedClients();
+    const errors: string[] = [];
+
+    for (let i = 0; i < clients.length; i++) {
+      const client = clients[i];
+      if (request.abortSignal?.aborted) {
+        throw new Error('Request aborted.');
+      }
+      try {
+        return await client.generateTurn(request);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`${client.id}: ${msg}`);
+        const next = clients[i + 1];
+        if (next) {
+          this.onFailover?.(`⚠ Coordinator "${client.id}" failed (${msg.slice(0, 120)}); failing over to "${next.id}"...`);
+        }
+      }
+    }
+
+    throw new Error(
+      `All coordinator providers failed:\n${errors.map((e) => `  - ${e}`).join('\n')}`,
+    );
+  }
+}

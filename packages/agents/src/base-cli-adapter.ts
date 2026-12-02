@@ -81,7 +81,15 @@ export function buildAgentEnvAllowlist(providerVars: string[], passEnv: string[]
   );
 }
 
+/** `which` spawns a subprocess per CLI; remember binary presence briefly (keyed by PATH so tests overriding PATH stay isolated). */
+const DETECT_CACHE_TTL_MS = 60_000;
+const detectCache = new Map<string, { at: number; found: boolean }>();
+
 export abstract class BaseCliAdapter implements AgentAdapter {
+  public static resetDetectCache(): void {
+    detectCache.clear();
+  }
+
   abstract readonly id: string;
   abstract readonly name: string;
   abstract readonly binaryName: string;
@@ -90,6 +98,19 @@ export abstract class BaseCliAdapter implements AgentAdapter {
 
   constructor(options: CliAdapterOptions = {}) {
     this.options = options;
+  }
+
+  /** Resolves reasoning effort: explicit user config (`agents.<id>.effort`) wins over per-task tiering. */
+  protected resolveEffectiveEffort(context?: AgentContext): string | undefined {
+    if (this.options.effort) return this.options.effort;
+    if (typeof context?.effort === 'string' && context.effort.trim()) {
+      return context.effort.trim();
+    }
+    const metaEffort = context?.task?.metadata?.effort;
+    if (typeof metaEffort === 'string' && metaEffort.trim()) {
+      return metaEffort.trim();
+    }
+    return undefined;
   }
 
   getModelConfig(): { model?: string; effort?: string } {
@@ -166,14 +187,22 @@ export abstract class BaseCliAdapter implements AgentAdapter {
   }
 
   async detect(): Promise<boolean> {
+    const cacheKey = `${this.commandBinary}::${process.env.PATH ?? ''}`;
+    const cached = detectCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < DETECT_CACHE_TTL_MS) {
+      return cached.found;
+    }
     try {
       const result = await ProcessRunner.run({
         command: 'which',
         args: [this.commandBinary],
         timeoutMs: 5000,
       });
-      return result.exitCode === 0;
+      const found = result.exitCode === 0;
+      detectCache.set(cacheKey, { at: Date.now(), found });
+      return found;
     } catch {
+      detectCache.set(cacheKey, { at: Date.now(), found: false });
       return false;
     }
   }

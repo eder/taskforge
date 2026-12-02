@@ -64,12 +64,13 @@ export class CodexAdapter extends BaseCliAdapter {
       ? context.mutationAllowed === false || context.task.forbiddenChanges.includes('*')
       : false;
 
+    const effectiveEffort = this.resolveEffectiveEffort(context);
     const modelFlagsForResume: string[] = [];
     if (!modelChosenByUser && this.options.model) {
       modelFlagsForResume.push('-c', `model="${this.options.model}"`);
     }
-    if (!effortChosenByUser && this.options.effort) {
-      modelFlagsForResume.push('-c', `model_reasoning_effort="${this.options.effort}"`);
+    if (!effortChosenByUser && effectiveEffort) {
+      modelFlagsForResume.push('-c', `model_reasoning_effort="${effectiveEffort}"`);
     }
 
     if (!this.hasCustomDefaultArgs && context?.providerSessionId) {
@@ -89,8 +90,8 @@ export class CodexAdapter extends BaseCliAdapter {
     if (!modelChosenByUser && this.options.model) {
       extraBeforePrompt.push('--model', this.options.model);
     }
-    if (!effortChosenByUser && this.options.effort) {
-      extraBeforePrompt.push('-c', `model_reasoning_effort="${this.options.effort}"`);
+    if (!effortChosenByUser && effectiveEffort) {
+      extraBeforePrompt.push('-c', `model_reasoning_effort="${effectiveEffort}"`);
     }
     if (!chosenByUser && context) {
       extraBeforePrompt.push('--sandbox', readOnly ? 'read-only' : 'workspace-write');
