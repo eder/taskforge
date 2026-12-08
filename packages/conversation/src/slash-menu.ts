@@ -24,6 +24,7 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
   { cmd: '/runs', desc: 'List recent multi-agent worktree runs' },
   { cmd: '/recover', desc: 'Recover project context from TaskForge, Claude, Codex, and Antigravity' },
   { cmd: '/auto', desc: 'Toggle auto-approve mode for this session (same as tf -y)' },
+  { cmd: '/memory', desc: 'View or curate durable project lessons & conventions (.taskforge/memory.md)' },
   { cmd: '/undo', desc: 'Safely revert the latest applied TaskForge run' },
   { cmd: '/compact', desc: 'Semantically compact coordinator history (preserves decisions, cuts tokens)' },
   { cmd: '/clear', desc: 'Reset conversation history and session approvals' },
