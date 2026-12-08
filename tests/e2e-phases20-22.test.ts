@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { TaskForgeDatabase } from '@taskforge/persistence';
 import { TaskGraph, Task } from '@taskforge/core';
-import { TuiDashboard, InteractiveShell } from '@taskforge/conversation';
+import { TuiDashboard, AgenticShell } from '@taskforge/conversation';
 import { GitHubWorkflowService } from '@taskforge/integration';
 import { DockerWorkerAdapter, SshWorkerAdapter } from '@taskforge/agents';
 import { TelemetryCollector } from '@taskforge/telemetry';
@@ -118,8 +118,8 @@ describe('Phases 20-22: Advanced UX (TUI), GitHub Workflow & Remote Workers', ()
       expect(dashboard).toContain('8.2s');
     });
 
-    it('handles /dash command in InteractiveShell', async () => {
-      const shell = new InteractiveShell({
+    it('handles /dash command in AgenticShell', async () => {
+      const shell = new AgenticShell({
         repoRoot: testRepoRoot,
         database: db,
       });
@@ -127,6 +127,7 @@ describe('Phases 20-22: Advanced UX (TUI), GitHub Workflow & Remote Workers', ()
       const response = await shell.handleInput('/dash');
       expect(response).toContain('TASKFORGE CONTROL PLANE');
       expect(response).toContain('Available Agents');
+      shell.close();
     });
   });
 

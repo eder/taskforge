@@ -26,7 +26,6 @@
     "@taskforge/workspace": "workspace:*",
     "@taskforge/execution": "workspace:*",
     "@taskforge/agents": "workspace:*",
-    "@taskforge/operator": "workspace:*",
     "@taskforge/planner": "workspace:*",
     "@taskforge/negotiation": "workspace:*",
     "@taskforge/router": "workspace:*",

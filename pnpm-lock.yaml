@@ -352,9 +352,6 @@ importers:
       '@taskforge/negotiation':
         specifier: workspace:*
         version: link:../negotiation
-      '@taskforge/operator':
-        specifier: workspace:*
-        version: link:../operator
       '@taskforge/persistence':
         specifier: workspace:*
         version: link:../persistence
