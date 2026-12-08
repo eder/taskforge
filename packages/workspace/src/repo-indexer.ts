@@ -519,7 +519,7 @@ export class RepositoryIndexer {
       this.db.exec('DROP TABLE IF EXISTS indexed_files; DROP TABLE IF EXISTS file_edges; DROP TABLE IF EXISTS file_fts;');
       this.db.exec('PRAGMA user_version = 2;');
     }
-    this.db.exec(
+    this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
 
