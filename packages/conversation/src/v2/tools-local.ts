@@ -8,6 +8,8 @@ import {
   resolveSafeWorkspacePath,
 } from './policy-gate.js';
 import type { ToolDefinition } from './types.js';
+import { parseReadOnlyCommand } from './read-only-command.js';
+import { prepareReadOnlyGit } from './read-only-git.js';
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'coverage', '.taskforge', '.next', '.turbo']);
 
@@ -79,15 +81,7 @@ function collectSearchFiles(root: string, startDir: string, maxFiles = 500): str
   return files.sort();
 }
 
-export interface LocalWorkspaceToolsOptions {
-  /** Optional callback fired when a shell command matching lint/typecheck/test/build exits 0. */
-  onVerificationCommandPassed?: (command: string) => Promise<void> | void;
-}
-
-export function createLocalWorkspaceTools(
-  gitService: GitService,
-  options: LocalWorkspaceToolsOptions = {},
-): ToolDefinition[] {
+export function createLocalWorkspaceTools(gitService: GitService): ToolDefinition[] {
   const listDirTool: ToolDefinition = {
     name: 'list_dir',
     description:
@@ -322,7 +316,18 @@ export function createLocalWorkspaceTools(
           : typeof args.ref === 'string' && args.ref.trim()
             ? args.ref.trim()
             : undefined;
-      const isRepo = await gitService.isGitRepo();
+      const gitOptions = await prepareReadOnlyGit(ctx.repoRoot);
+      const readGit = async (gitArgs: string[]): Promise<string> => {
+        const result = await ProcessRunner.run({
+          command: 'git', args: [...gitOptions.args, ...gitArgs], env: gitOptions.env,
+          cwd: ctx.repoRoot, timeoutMs: 30_000, abortSignal: ctx.abortSignal,
+        });
+        if (result.exitCode !== 0 || result.timedOut || result.cancelled) {
+          throw new Error(result.stderr.trim() || 'Git inspection did not complete.');
+        }
+        return result.stdout.trim();
+      };
+      const isRepo = await readGit(['rev-parse', '--is-inside-work-tree']).then((value) => value === 'true').catch(() => false);
       if (!isRepo) {
         const childRepos = listChildGitRepos(ctx.repoRoot);
         const childNote =
@@ -336,40 +341,56 @@ export function createLocalWorkspaceTools(
         };
       }
 
+      let targetCommit: string | undefined;
+      if (targetBranch && (action === 'diff' || action === 'log')) {
+        try {
+          targetCommit = await readGit(['rev-parse', '--verify', '--end-of-options', `${targetBranch}^{commit}`]);
+          if (!/^[a-f0-9]{40,64}$/i.test(targetCommit)) throw new Error('Invalid commit');
+        } catch {
+          return { ok: false, output: `Unknown or invalid Git ref: ${targetBranch}` };
+        }
+      }
+
       if (action === 'repo_info') {
-        const status = await gitService.getStatus(ctx.repoRoot);
+        const [currentBranch, headCommit, porcelain] = await Promise.all([
+          readGit(['symbolic-ref', '--quiet', '--short', 'HEAD']).catch(() => 'HEAD'),
+          readGit(['rev-parse', '--verify', 'HEAD']).catch(() => 'EMPTY_TREE'),
+          readGit(['status', '--porcelain=v1', '--ignore-submodules=dirty']),
+        ]);
+        const uncommittedFiles = porcelain ? porcelain.split('\n') : [];
+        const isClean = uncommittedFiles.length === 0;
         return {
           ok: true,
           output: [
             `Repository: ${ctx.repoRoot}`,
-            `Branch: ${status.currentBranch}`,
-            `HEAD: ${status.headCommit === 'EMPTY_TREE' ? 'no commits yet (unborn HEAD)' : status.headCommit.slice(0, 8)}`,
-            `Working tree: ${status.isClean ? 'clean' : `${status.uncommittedFiles.length} uncommitted file(s)`}`,
+            `Branch: ${currentBranch}`,
+            `HEAD: ${headCommit === 'EMPTY_TREE' ? 'no commits yet (unborn HEAD)' : headCommit.slice(0, 8)}`,
+            `Working tree: ${isClean ? 'clean' : `${uncommittedFiles.length} uncommitted file(s)`}`,
           ].join('\n'),
           data: {
             isGitRepo: true,
-            branch: status.currentBranch,
-            hasCommits: status.headCommit !== 'EMPTY_TREE',
-            isClean: status.isClean,
+            branch: currentBranch,
+            hasCommits: headCommit !== 'EMPTY_TREE',
+            isClean,
           },
         };
       }
 
       if (action === 'status') {
-        const out = (await gitService.exec(['status', '-sb'], ctx.repoRoot).catch(() => '')).trim();
+        const out = await readGit(['status', '-sb', '--ignore-submodules=dirty']);
         return { ok: true, output: out || '(clean)' };
       }
 
       if (action === 'diff') {
-        if (targetBranch) {
+        if (targetBranch && targetCommit) {
           const commits = (
-            await gitService.exec(['log', '--oneline', `HEAD..${targetBranch}`], ctx.repoRoot).catch(() => '')
+            await readGit(['log', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--oneline', `HEAD..${targetCommit}`]).catch(() => '')
           ).trim();
           const stat = (
-            await gitService.exec(['diff', `HEAD...${targetBranch}`, '--stat'], ctx.repoRoot).catch(() => '')
+            await readGit(['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', `HEAD...${targetCommit}`, '--stat']).catch(() => '')
           ).trim();
           const diff = (
-            await gitService.exec(['diff', `HEAD...${targetBranch}`], ctx.repoRoot).catch(() => '')
+            await readGit(['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', `HEAD...${targetCommit}`]).catch(() => '')
           ).trim();
           const parts = [
             `Branch: ${targetBranch} vs HEAD`,
@@ -379,25 +400,23 @@ export function createLocalWorkspaceTools(
           ].filter(Boolean);
           return { ok: true, output: parts.join('\n\n') };
         }
-        const stat = (await gitService.exec(['diff', 'HEAD', '--stat'], ctx.repoRoot).catch(() => '')).trim();
-        const diff = (await gitService.exec(['diff', 'HEAD'], ctx.repoRoot).catch(() => '')).trim();
+        const stat = await readGit(['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', 'HEAD', '--stat']).catch(() => '');
+        const diff = await readGit(['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', 'HEAD']).catch(() => '');
         const untracked = (
-          await gitService.exec(['ls-files', '--others', '--exclude-standard'], ctx.repoRoot).catch(() => '')
+          await readGit(['ls-files', '--others', '--exclude-standard']).catch(() => '')
         ).trim();
         const parts = [stat, untracked ? `Untracked:\n${untracked}` : '', diff].filter(Boolean);
         return { ok: true, output: parts.length > 0 ? parts.join('\n\n') : '(no changes)' };
       }
 
       if (action === 'log') {
-        const logArgs = targetBranch
-          ? ['log', '-n', '15', '--oneline', targetBranch]
-          : ['log', '-n', '15', '--oneline'];
-        const out = (await gitService.exec(logArgs, ctx.repoRoot).catch(() => '(no commits yet)')).trim();
+        const logArgs = ['log', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '-n', '15', '--oneline', ...(targetCommit ? [targetCommit] : [])];
+        const out = await readGit(logArgs).catch(() => '(no commits yet)');
         return { ok: true, output: out || '(no commits yet)' };
       }
 
       if (action === 'branches') {
-        const out = (await gitService.exec(['branch', '-a'], ctx.repoRoot).catch(() => '')).trim();
+        const out = await readGit(['branch', '-a']).catch(() => '');
         return { ok: true, output: out || '(no branches yet)' };
       }
 
@@ -431,26 +450,27 @@ export function createLocalWorkspaceTools(
       if (!command) return { ok: false, output: 'Missing required parameter "command".' };
       const timeoutMs = Math.min(300, Math.max(5, Number(args.timeoutSeconds) || 120)) * 1000;
 
+      const readOnly = parseReadOnlyCommand(command);
+      const gitOptions = readOnly?.command === 'git' ? await prepareReadOnlyGit(ctx.repoRoot) : undefined;
       const result = await ProcessRunner.run({
-        command: process.env.SHELL || '/bin/sh',
-        args: ['-lc', command],
+        command: readOnly?.command ?? (process.env.SHELL || '/bin/sh'),
+        args: gitOptions ? [...gitOptions.args, ...readOnly!.args.slice(1)] : readOnly?.args ?? ['-lc', command],
+        env: gitOptions?.env,
         cwd: ctx.repoRoot,
         timeoutMs,
         abortSignal: ctx.abortSignal,
       });
 
-      if (result.exitCode === 0 && /\bgit\b.*\binit\b/i.test(command)) {
+      const succeeded = result.exitCode === 0 && !result.timedOut && !result.cancelled;
+      if (succeeded && /\bgit\b.*\binit\b/i.test(command)) {
         await gitService.ensureLocalExclude('.taskforge/').catch(() => {});
-      }
-      if (result.exitCode === 0 && /\b(?:test|lint|typecheck|build|vitest|jest|tsc|eslint)\b/i.test(command)) {
-        await options.onVerificationCommandPassed?.(command);
       }
       await ctx.onRepoStateChanged?.();
 
       const combined = [result.stdout, result.stderr].filter((s) => s.trim()).join('\n').trim();
       return {
-        ok: result.exitCode === 0,
-        output: `exit ${result.exitCode}\n${combined || '(no output)'}`,
+        ok: succeeded,
+        output: `${result.timedOut ? 'timed out; ' : result.cancelled ? 'cancelled; ' : ''}exit ${result.exitCode}\n${combined || '(no output)'}`,
         data: { exitCode: result.exitCode },
       };
     },

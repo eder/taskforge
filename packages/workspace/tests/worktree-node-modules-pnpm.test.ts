@@ -48,7 +48,8 @@ describe('WorktreeManager pnpm v12 node_modules compatibility', () => {
     expect(fs.lstatSync(path.join(wtNm, 'vitest')).isSymbolicLink()).toBe(true);
     expect(fs.existsSync(path.join(wtNm, 'vitest', 'package.json'))).toBe(true);
     expect(fs.lstatSync(path.join(wtNm, '.pnpm')).isSymbolicLink()).toBe(true);
-    expect(fs.lstatSync(path.join(wtNm, '.bin')).isSymbolicLink()).toBe(true);
+    expect(fs.lstatSync(path.join(wtNm, '.bin')).isDirectory()).toBe(true);
+    expect(fs.lstatSync(path.join(wtNm, '.bin')).isSymbolicLink()).toBe(false);
 
     // pnpm v12 task/workspace runtime state files are NOT shared across worktrees
     expect(fs.existsSync(path.join(wtNm, '.pnpm-task-run-state-v1'))).toBe(false);

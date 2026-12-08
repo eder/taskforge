@@ -5,8 +5,10 @@ import {
   AgentCapabilities,
   AgentContext,
   AgentResult,
+  resolveSafeWorkspacePath,
 } from '@taskforge/shared';
 import { AgentAdapter } from './adapter-interface.js';
+import { isReadOnlyAgentContext } from './execution-policy.js';
 import type { StructuredQueryRequest, StructuredQueryResult } from './structured-output.js';
 
 export interface OllamaAdapterOptions {
@@ -44,32 +46,8 @@ const MAX_READ_CHARS = 24_000;
 const MAX_SEARCH_MATCHES = 40;
 const MAX_LIST_FILES = 200;
 
-/**
- * Resolves a relative path strictly inside `worktreeRoot`, rejecting absolute
- * escapes, `..` traversal, `.git` metadata edits, and symlink escapes.
- */
 function resolveSafeWorktreePath(worktreeRoot: string, rawPath: string): string {
-  const cleaned = rawPath.trim().replace(/^\/+/, '');
-  if (!cleaned) {
-    throw new Error('Path must be a non-empty relative path inside the repository.');
-  }
-  const rootResolved = path.resolve(worktreeRoot);
-  const candidate = path.resolve(rootResolved, cleaned);
-  if (candidate !== rootResolved && !candidate.startsWith(`${rootResolved}${path.sep}`)) {
-    throw new Error(`Path "${rawPath}" escapes the allowed worktree boundary.`);
-  }
-  const rel = path.relative(rootResolved, candidate);
-  if (rel === '.git' || rel.startsWith(`.git${path.sep}`)) {
-    throw new Error(`Access to ".git" metadata is forbidden.`);
-  }
-  if (fs.existsSync(candidate)) {
-    const realRoot = fs.realpathSync(rootResolved);
-    const realCandidate = fs.realpathSync(candidate);
-    if (realCandidate !== realRoot && !realCandidate.startsWith(`${realRoot}${path.sep}`)) {
-      throw new Error(`Symlink "${rawPath}" escapes the allowed worktree boundary.`);
-    }
-  }
-  return candidate;
+  return resolveSafeWorkspacePath(worktreeRoot, rawPath);
 }
 
 function walkFiles(root: string, subDir: string, maxFiles = MAX_LIST_FILES): string[] {
@@ -518,7 +496,7 @@ export class OllamaAdapter implements AgentAdapter {
     context.abortSignal?.addEventListener('abort', onAbort, { once: true });
 
     try {
-      const mutationAllowed = Boolean(context.mutationAllowed);
+      const mutationAllowed = context.mutationAllowed === true && !isReadOnlyAgentContext(context);
       const hasWorktree = Boolean(context.worktreePath && fs.existsSync(context.worktreePath));
       const tools = hasWorktree ? buildOllamaTools(mutationAllowed) : undefined;
       const scopeNote =

@@ -8,6 +8,7 @@ import {
 
 import { BaseCliAdapter, CliAdapterOptions } from './base-cli-adapter.js';
 import { parseCodexLoginStatus, type AuthStatus } from './auth-status.js';
+import { isReadOnlyAgentContext } from './execution-policy.js';
 import {
   parseCodexStructuredOutput,
   type StructuredQueryRequest,
@@ -60,9 +61,7 @@ export class CodexAdapter extends BaseCliAdapter {
       (a) => a === '-m' || a === '--model' || a.startsWith('--model=') || a.startsWith('model='),
     );
     const effortChosenByUser = userArgs.some((a) => a.includes('model_reasoning_effort'));
-    const readOnly = context
-      ? context.mutationAllowed === false || context.task.forbiddenChanges.includes('*')
-      : false;
+    const readOnly = context ? isReadOnlyAgentContext(context) : false;
 
     const effectiveEffort = this.resolveEffectiveEffort(context);
     const modelFlagsForResume: string[] = [];

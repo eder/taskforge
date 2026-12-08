@@ -161,6 +161,78 @@ describe.concurrent('DeliveryService', () => {
     });
   });
 
+  describe.concurrent('detached checkout preservation', () => {
+    it('preserves the original detached commit through preflight, apply and undo', async () => {
+      await withDeliverySandbox(async (s) => {
+        const runId = 'run-detached-delivery';
+        s.runRepo.create(runId);
+        const branch = await s.createIntegrationBranch(runId, 'candidate.txt', 'candidate\n');
+        s.service.markReady(runId, branch, 'main', s.baseCommit);
+        fs.writeFileSync(path.join(s.repoRoot, 'later.txt'), 'main advanced\n');
+        const originalMain = await s.gitService.stageAndCommit('main advanced', s.repoRoot);
+        await s.gitService.exec(['checkout', '--detach', s.baseCommit], s.repoRoot);
+
+        const expectDetachedBase = async () => {
+          expect(await s.gitService.getStatus(s.repoRoot)).toMatchObject({
+            currentBranch: 'HEAD', headCommit: s.baseCommit, isClean: true,
+          });
+        };
+        expect((await s.service.preflight(runId)).wouldConflict).toBe(false);
+        await expectDetachedBase();
+        expect(await s.gitService.resolveRef('main')).toBe(originalMain);
+
+        const applied = await s.service.apply(runId);
+        await expectDetachedBase();
+        expect(await s.gitService.resolveRef('main')).toBe(applied.commit);
+        expect(await s.gitService.exec(['show', 'main:candidate.txt'])).toBe('candidate');
+
+        const undone = await s.service.undo(runId);
+        await expectDetachedBase();
+        expect(await s.gitService.resolveRef('main')).toBe(undone.revertCommit);
+        expect(await s.gitService.getTreeHash('main')).toBe(await s.gitService.getTreeHash(originalMain));
+      });
+    });
+
+    it('preserves a detached checkout after a conflicting preflight', async () => {
+      await withDeliverySandbox(async (s) => {
+        const runId = 'run-detached-conflict';
+        s.runRepo.create(runId);
+        const branch = await s.createIntegrationBranch(runId, 'shared.txt', 'agent edit\n');
+        s.service.markReady(runId, branch, 'main', s.baseCommit);
+        fs.writeFileSync(path.join(s.repoRoot, 'shared.txt'), 'human edit\n');
+        const mainHead = await s.gitService.stageAndCommit('conflicting main edit', s.repoRoot);
+        await s.gitService.exec(['checkout', '--detach', s.baseCommit], s.repoRoot);
+
+        const preflight = await s.service.preflight(runId);
+        expect(preflight.wouldConflict).toBe(true);
+        expect(preflight.conflictingFiles).toContain('shared.txt');
+        expect(await s.gitService.getStatus(s.repoRoot)).toMatchObject({
+          currentBranch: 'HEAD', headCommit: s.baseCommit, isClean: true,
+        });
+        expect(await s.gitService.resolveRef('main')).toBe(mainHead);
+      });
+    });
+
+    it('preserves a detached checkout when undo conflicts with later work', async () => {
+      await withDeliverySandbox(async (s) => {
+        const runId = 'run-detached-undo-conflict';
+        s.runRepo.create(runId);
+        const branch = await s.createIntegrationBranch(runId, 'candidate.txt', 'candidate\n');
+        s.service.markReady(runId, branch, 'main', s.baseCommit);
+        await s.service.apply(runId);
+        fs.writeFileSync(path.join(s.repoRoot, 'candidate.txt'), 'later human edit\n');
+        const mainHead = await s.gitService.stageAndCommit('later edit', s.repoRoot);
+        await s.gitService.exec(['checkout', '--detach', s.baseCommit], s.repoRoot);
+
+        await expect(s.service.undo(runId)).rejects.toThrow(/would conflict/);
+        expect(await s.gitService.getStatus(s.repoRoot)).toMatchObject({
+          currentBranch: 'HEAD', headCommit: s.baseCommit, isClean: true,
+        });
+        expect(await s.gitService.resolveRef('main')).toBe(mainHead);
+      });
+    });
+  });
+
   describe.concurrent('prepareDeliveryBranch', () => {
     it('creates a goal-slug branch at the integration head and persists it', async () => {
       await withDeliverySandbox(async ({ repoRoot, gitService, baseCommit, runRepo, service, createIntegrationBranch }) => {

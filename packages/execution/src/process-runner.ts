@@ -47,6 +47,10 @@ export class ProcessRunner {
       stdin,
     } = options;
 
+    if (abortSignal?.aborted) {
+      return { exitCode: 130, stdout: '', stderr: '', durationMs: 0, timedOut: false, cancelled: true };
+    }
+
     const sanitizedEnv = sanitizeEnvironment(process.env, env, envPolicy);
 
     let logStream: fs.WriteStream | undefined;
@@ -65,10 +69,16 @@ export class ProcessRunner {
       let timedOut = false;
       let cancelled = false;
       let timer: NodeJS.Timeout | undefined;
+      let forceKillTimer: NodeJS.Timeout | undefined;
+      let onAbort: (() => void) | undefined;
       let child: ChildProcess | undefined;
+      let settled = false;
 
       const cleanup = () => {
+        settled = true;
         if (timer) clearTimeout(timer);
+        if (forceKillTimer) clearTimeout(forceKillTimer);
+        if (onAbort) abortSignal?.removeEventListener('abort', onAbort);
         if (logStream) logStream.end();
         if (child?.stdin && !child.stdin.destroyed) {
           try {
@@ -129,7 +139,7 @@ export class ProcessRunner {
       const pid = child.pid;
 
       const killProcess = (signal: NodeJS.Signals = 'SIGTERM') => {
-        if (!child || child.killed) return;
+        if (!child || settled) return;
         try {
           if (pid && process.platform !== 'win32') {
             // Kill entire process group
@@ -146,13 +156,17 @@ export class ProcessRunner {
         }
       };
 
+      const terminateProcess = () => {
+        killProcess('SIGTERM');
+        if (!forceKillTimer) {
+          forceKillTimer = setTimeout(() => killProcess('SIGKILL'), 2000);
+        }
+      };
+
       if (timeoutMs > 0) {
         timer = setTimeout(() => {
           timedOut = true;
-          killProcess('SIGTERM');
-          setTimeout(() => {
-            killProcess('SIGKILL');
-          }, 2000);
+          terminateProcess();
         }, timeoutMs);
       }
 
@@ -161,13 +175,11 @@ export class ProcessRunner {
           cancelled = true;
           killProcess('SIGKILL');
         } else {
-          abortSignal.addEventListener('abort', () => {
+          onAbort = () => {
             cancelled = true;
-            killProcess('SIGTERM');
-            setTimeout(() => {
-              killProcess('SIGKILL');
-            }, 2000);
-          });
+            terminateProcess();
+          };
+          abortSignal.addEventListener('abort', onAbort, { once: true });
         }
       }
 

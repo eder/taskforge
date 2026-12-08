@@ -30,7 +30,7 @@ import {
   EscalationHandler,
 } from '@taskforge/collaboration';
 import { AgenticShell } from '@taskforge/conversation';
-import { TaskForgeConfig, TaskPreflightResult } from '@taskforge/shared';
+import { getDefaultConfig, TaskForgeConfig, TaskPreflightResult } from '@taskforge/shared';
 
 describe('TaskForge Phases 6-13 End-to-End Orchestration', () => {
   let testDir: string;
@@ -52,55 +52,24 @@ describe('TaskForge Phases 6-13 End-to-End Orchestration', () => {
   let integrationService: IntegrationService;
   let headCommit: string;
 
-  const testConfig: TaskForgeConfig = {
-    version: 1,
-    project: { name: 'test-e2e-phases6-13' },
-    execution: {
-      runsDir: '.taskforge/runs',
-      worktreesDir: '.taskforge/worktrees',
-      databasePath: ':memory:',
-      maxConcurrentTasks: 4,
-      maxAgentsPerTask: 3,
-      perAgentWorktrees: true,
-      defaultTimeoutMs: 30000,
-    },
-    agents: {
-      concurrency: {
-        'fake-investigator-1': 1,
-        'fake-investigator-2': 1,
-        'fake-investigator-3': 1,
-        'fake-implementer': 1,
-        'fake-escalator': 1,
-      },
-    },
-    verification: {
-      tests: false,
-      lint: false,
-      typecheck: false,
-      maxReworkCycles: 2,
-    },
-    integration: {
-      strategy: 'cherry-pick',
-      requirePassingVerification: false,
-      autoPush: false,
-    },
-    router: {
-      provider: 'static',
-      model: 'gpt-5.6-luna',
-      timeoutMs: 15000,
-    },
-    planner: {
-      agent: 'fake-implementer',
-      timeoutMs: 30000,
-    },
-    collaboration: {
-      maxMessagesPerTask: 10,
-      maxRounds: 3,
-      synthesisBeforeImplementation: true,
-    },
-  };
+  let testConfig: TaskForgeConfig;
 
   beforeEach(async () => {
+    testConfig = getDefaultConfig();
+    testConfig.execution.maxParallelTasks = 4;
+    testConfig.execution.defaultTimeoutMinutes = 0.5;
+    testConfig.execution.databasePath = ':memory:';
+    testConfig.agents = Object.fromEntries([
+      'fake-investigator-1', 'fake-investigator-2', 'fake-investigator-3',
+      'fake-implementer', 'fake-escalator', 'fake-helper',
+    ].map((id) => [id, { enabled: true, maxParallel: 1 }]));
+    testConfig.verification.tests = false;
+    testConfig.verification.lint = false;
+    testConfig.verification.typecheck = false;
+    testConfig.router.provider = 'static';
+    testConfig.router.timeoutSeconds = 15;
+    testConfig.planner.agent = 'fake-implementer';
+
     testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taskforge-e2e-6-13-'));
     repoDir = path.join(testDir, 'repo');
     fs.mkdirSync(repoDir, { recursive: true });
@@ -486,7 +455,10 @@ describe('TaskForge Phases 6-13 End-to-End Orchestration', () => {
       updatedAt: new Date(),
     };
 
-    taskRepo.create({
+    // CommunicationBus created a placeholder before the plan was available.
+    // Finalizing that same run's plan must preserve its already recorded messages.
+    const createdAt = taskRepo.get(collabTask.id)!.createdAt;
+    taskRepo.savePlan({
       id: collabTask.id,
       runId,
       goalId,
@@ -496,6 +468,8 @@ describe('TaskForge Phases 6-13 End-to-End Orchestration', () => {
       status: collabTask.status,
       contract: collabTask.contract,
     });
+    expect(taskRepo.get(collabTask.id)?.createdAt).toBe(createdAt);
+    expect(db.prepare('SELECT * FROM agent_messages WHERE run_id = ?').all(runId)).toHaveLength(3);
 
     const taskGraph = new TaskGraph([collabTask]);
 
@@ -534,7 +508,8 @@ describe('TaskForge Phases 6-13 End-to-End Orchestration', () => {
     expect(audit.tasks[0].status).toBe('integrated');
   });
 
-  it('Phase 13: Emergent Collaboration Escalation (COLLABORATION_ESCALATED)', async () => {
+  it.each([1, 4])('Phase 13: Emergent Collaboration Escalation with %i slot(s) (COLLABORATION_ESCALATED)', async (maxParallelTasks) => {
+    testConfig.execution.maxParallelTasks = maxParallelTasks;
     const runId = 'run-escalation-test';
     const goalId = 'goal-escalation';
     goalRepo.create({
@@ -619,7 +594,10 @@ describe('TaskForge Phases 6-13 End-to-End Orchestration', () => {
       escalationHandler,
     });
 
-    await scheduler.run();
+    const result = await scheduler.run();
+    expect(result.status).toBe('completed');
+    expect(escalatingAgent.executedAssignments).toHaveLength(1);
+    expect(helperAgent.executedAssignments).toHaveLength(1);
 
     // Verify COLLABORATION_ESCALATED event was audited
     const events = eventRepo.listByRun(runId);

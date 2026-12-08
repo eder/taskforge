@@ -9,7 +9,8 @@ import {
   getDefaultConfig,
 } from '@taskforge/shared';
 import { type AgentAdapter, AgentRegistry } from '@taskforge/agents';
-import { TaskForgeDatabase, TaskRepository, AssignmentRepository } from '@taskforge/persistence';
+import { TaskForgeDatabase, TaskRepository, AssignmentRepository, EventRepository, RunRepository } from '@taskforge/persistence';
+import { NegotiationManager, type PreflightEvaluator } from '@taskforge/negotiation';
 import { GitService, WorktreeManager } from '@taskforge/workspace';
 import { TaskGraph, type Task } from '@taskforge/core';
 import type { RoutingProvider } from '@taskforge/router';
@@ -122,6 +123,98 @@ describe('multiple runs in one database', () => {
   afterEach(async () => {
     await worktrees.prune().catch(() => {});
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function orchestratorWithNegotiator(db: TaskForgeDatabase, evaluator: PreflightEvaluator) {
+    const config = getDefaultConfig();
+    config.verification.tests = false;
+    config.verification.lint = false;
+    config.verification.typecheck = false;
+    config.verification.review = false;
+    const registry = new AgentRegistry(false);
+    registry.register(new NoopWriter());
+    return new RunOrchestrator({
+      repoRoot: root, config, database: db, agentRegistry: registry,
+      gitService: git, worktreeManager: worktrees,
+      negotiator: new NegotiationManager(evaluator, new EventRepository(db), db),
+    });
+  }
+
+  it('keeps both runs and preflight evidence when their negotiations overlap', async () => {
+    const dbPath = path.join(root, '.taskforge', 'concurrent.sqlite');
+    const dbA = new TaskForgeDatabase(dbPath);
+    const dbB = new TaskForgeDatabase(dbPath);
+    let firstEvaluations = 0;
+    let release!: () => void;
+    const bothNegotiating = new Promise<void>((resolve) => { release = resolve; });
+    const evaluator: PreflightEvaluator = {
+      evaluate: async (candidate) => {
+        if (candidate.dependencies.length === 0) {
+          firstEvaluations++;
+          if (firstEvaluations === 2) release();
+          await bothNegotiating;
+        }
+        return { taskId: candidate.id, decision: 'accept', understanding: candidate.title,
+          concerns: [], missingContext: [], suggestedDependencies: [] };
+      },
+    };
+    const makeGraph = () => new TaskGraph([
+      { ...task('TASK-01'), status: 'proposed' },
+      { ...task('TASK-02', ['TASK-01']), status: 'proposed' },
+    ]);
+    try {
+      const [a, b] = await Promise.all([
+        orchestratorWithNegotiator(dbA, evaluator).run('Implement first output', { runId: 'concurrent-a', preplannedGraph: makeGraph() }),
+        orchestratorWithNegotiator(dbB, evaluator).run('Implement second output', { runId: 'concurrent-b', preplannedGraph: makeGraph() }),
+      ]);
+      expect(a.status).toBe('completed');
+      expect(b.status).toBe('completed');
+      const rows = new TaskRepository(dbA);
+      const aTasks = rows.listByRun(a.runId);
+      const bTasks = rows.listByRun(b.runId);
+      expect(aTasks).toHaveLength(2);
+      expect(bTasks).toHaveLength(2);
+      expect(new Set([...aTasks, ...bTasks].map((t) => t.id)).size).toBe(4);
+      for (const result of [a, b]) {
+        const ids = new Set(rows.listByRun(result.runId).map((t) => t.id));
+        const assignments = new AssignmentRepository(dbA).listByRun(result.runId);
+        expect(assignments).toHaveLength(2);
+        expect(assignments.every((assignment) => ids.has(assignment.taskId))).toBe(true);
+        expect(rows.listByRun(result.runId).every((record) => record.dependencies?.every((id) => ids.has(id)))).toBe(true);
+        const evidence = dbA.prepare('SELECT task_id FROM preflight_results WHERE run_id = ?').all(result.runId);
+        expect(evidence).toHaveLength(2);
+        expect(evidence.every((row) => ids.has(String(row.task_id)))).toBe(true);
+      }
+    } finally {
+      dbA.close();
+      dbB.close();
+    }
+  });
+
+  it('records negotiation failure and prevents resume from treating reserved ids as an accepted plan', async () => {
+    const db = new TaskForgeDatabase(':memory:');
+    const orchestrator = orchestratorWithNegotiator(db, {
+      evaluate: async (candidate) => {
+        if (candidate.dependencies.length > 0) throw new Error('preflight unavailable');
+        return { taskId: candidate.id, decision: 'accept', understanding: candidate.title,
+          concerns: [], missingContext: [], suggestedDependencies: [] };
+      },
+    });
+    const graph = new TaskGraph([
+      { ...task('TASK-01'), status: 'proposed' },
+      { ...task('TASK-02', ['TASK-01']), status: 'proposed' },
+    ]);
+    try {
+      await expect(orchestrator.run('Implement output', { runId: 'negotiation-failed', preplannedGraph: graph })).rejects.toThrow('preflight unavailable');
+      expect(new RunRepository(db).get('negotiation-failed')?.status).toBe('failed');
+      expect(new TaskRepository(db).listByRun('negotiation-failed').map((record) => record.id)).toEqual(['TASK-01']);
+      expect(db.prepare('SELECT task_id FROM preflight_results WHERE run_id = ?').all('negotiation-failed')).toEqual([{ task_id: 'TASK-01' }]);
+      expect(new AssignmentRepository(db).listByRun('negotiation-failed')).toEqual([]);
+      expect(await orchestrator.checkResumable('negotiation-failed')).toContain('did not complete planning/negotiation');
+      expect(new TaskRepository(db).idExists('TASK-01')).toBe(true);
+    } finally {
+      db.close();
+    }
   });
 
   it('keeps the first run intact when a second run reuses TASK-01 ids', async () => {

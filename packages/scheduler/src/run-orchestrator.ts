@@ -47,7 +47,7 @@ import {
   normalizeGraphForExecutionIntent,
   enforceLightweightReadOnlyPlanInvariant,
 } from '@taskforge/planner';
-import { NegotiationManager } from '@taskforge/negotiation';
+import { NegotiationManager, enforceArchitectureBoundaryDecision } from '@taskforge/negotiation';
 import {
   StaticRoutingProvider,
   AgentSelector,
@@ -71,7 +71,7 @@ import {
   SchedulerResumeState,
 } from './deterministic-scheduler.js';
 import { executeExecutionTeam } from './execution-team.js';
-import { applyTaskIdRemap, planTaskIdRemap } from './task-id-allocation.js';
+import { reserveTaskGraphIds } from './task-id-allocation.js';
 import type { PreservedCandidate } from './task-recovery.js';
 import { allowedWritersForTask } from './task-policy.js';
 import { CommunicationBus, EscalationHandler, SessionRegistry } from '@taskforge/collaboration';
@@ -401,6 +401,7 @@ export class RunOrchestrator {
       ...(options.priorContext ? { priorContext: options.priorContext } : {}),
       // Kept so a resume cannot loosen what the model-assisted reading tightened.
       executionIntent,
+      planReady: false,
     });
     if (options.priorContext) {
       this.eventRepo.append({
@@ -430,25 +431,35 @@ export class RunOrchestrator {
       rawGraph = await this.planner.plan(goal, repoProfile);
     }
 
-    // Task ids must be unique across runs (see task-id-allocation.ts).
-    const idRemap = planTaskIdRemap(
-      rawGraph,
-      {
-        isTaken: (id) => this.taskRepo.idExists(id),
-        maxNumericId: () => this.taskRepo.maxNumericTaskId(),
-      },
-      runId,
-    );
-    if (idRemap) {
-      rawGraph = applyTaskIdRemap(rawGraph, idRemap);
+    // Include structural tasks before reserving ids. Negotiation repeats this
+    // idempotent guard, but must never invent an unreserved cross-run identity.
+    const architectureGuard = enforceArchitectureBoundaryDecision(rawGraph);
+    const reservation = reserveTaskGraphIds(rawGraph, this.taskRepo, runId);
+    rawGraph = reservation.graph;
+    if (reservation.mapping) {
       options.onProgress?.(
-        `Task ids renumbered to stay unique across runs: ${[...idRemap].map(([from, to]) => `${from}→${to}`).join(', ')}`,
+        `Task ids renumbered to stay unique across runs: ${[...reservation.mapping].map(([from, to]) => `${from}→${to}`).join(', ')}`,
       );
     }
+    if (architectureGuard.changed) {
+      const taskId = reservation.mapping?.get(architectureGuard.architectureTaskId!) ?? architectureGuard.architectureTaskId;
+      this.eventRepo.append({
+        id: `evt-${randomUUID()}`,
+        runId,
+        taskId,
+        type: 'PLAN_INVARIANT_ENFORCED',
+        payload: { invariant: 'architecture_boundary_before_stateful_mutation', taskId, reason: architectureGuard.reason },
+        timestamp: new Date(),
+      });
+    }
 
-    // 5. Preflight Negotiation
+    // 5. Preflight Negotiation. A failed negotiation is not a resumable accepted
+    // plan: keep its evidence, but do not let resume silently skip the failure.
     options.onProgress?.('Executing preflight contract negotiation...');
-    const negotiatedGraph = await this.negotiator.negotiateGraph(rawGraph, runId);
+    const negotiatedGraph = await this.negotiator.negotiateGraph(rawGraph, runId).catch((error) => {
+      this.runRepo.updateStatus(runId, 'failed');
+      throw error;
+    });
     const invariant = enforceLightweightReadOnlyPlanInvariant(
       negotiatedGraph,
       goal,
@@ -505,7 +516,10 @@ export class RunOrchestrator {
       );
     }
 
-    persistTaskGraph(this.taskRepo, graph, runId, goal.id);
+    this.taskRepo.transaction(() => {
+      persistTaskGraph(this.taskRepo, graph, runId, goal.id);
+      this.runRepo.mergeMetadata(runId, { planReady: true });
+    });
 
     return this.executeGraph({
       runId,
@@ -542,6 +556,9 @@ export class RunOrchestrator {
 
     const goal = run.goalId ? this.goalRepo.get(run.goalId) : undefined;
     const metadata = run.metadataJson ? JSON.parse(run.metadataJson) : {};
+    if (metadata.planReady === false) {
+      throw new Error(`Run ${runId} did not complete planning/negotiation. Start a new run instead of resuming an unapproved plan.`);
+    }
     const goalDescription: string | undefined = metadata.goalDescription ?? goal?.description;
     if (!goalDescription) throw new Error(`Run ${runId} has no recorded goal; cannot resume.`);
 
@@ -687,11 +704,13 @@ export class RunOrchestrator {
     // repair scope, then the original pending tasks automatically continue on top of
     // its integrated commit while keeping their own original contracts and scopes.
     if (options.repairTask) {
-      let repairSeq = 1;
-      while (this.taskRepo.idExists(`REPAIR-${repairSeq}`)) {
-        repairSeq++;
-      }
-      const repairId = `REPAIR-${repairSeq}`;
+      const repairId = this.taskRepo.transaction(() => {
+        let repairSeq = 1;
+        while (this.taskRepo.idExists(`REPAIR-${repairSeq}`)) repairSeq++;
+        const id = `REPAIR-${repairSeq}`;
+        this.taskRepo.reserveIds([id], runId);
+        return id;
+      });
       const integratedSet = new Set(integratedIds);
       const rootPending = pending.filter((t) =>
         (t.dependencies ?? []).every((dep) => integratedSet.has(dep)),
@@ -1364,17 +1383,20 @@ export function persistTaskGraph(
   runId: string,
   goalId: string,
 ): void {
-  for (const task of graph.topologicalSort()) {
-    taskRepo.create({
-      id: task.id,
-      runId,
-      goalId,
-      title: task.title,
-      description: task.description,
-      type: task.type,
-      status: task.status,
-      contract: task.contract,
-      dependencies: task.dependencies,
-    });
-  }
+  taskRepo.transaction(() => {
+    for (const task of graph.topologicalSort()) {
+      taskRepo.savePlan({
+        id: task.id,
+        runId,
+        goalId,
+        title: task.title,
+        description: task.description,
+        type: task.type,
+        status: task.status,
+        contract: task.contract,
+        acceptanceCriteria: task.acceptanceCriteria,
+        dependencies: task.dependencies,
+      });
+    }
+  });
 }

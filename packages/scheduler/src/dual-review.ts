@@ -2,7 +2,7 @@ import { TaskForgeConfig } from '@taskforge/shared';
 import { Task } from '@taskforge/core';
 import { AgentAdapter, AgentQuotaTracker } from '@taskforge/agents';
 import { AgentFitScorer } from '@taskforge/router';
-import { ruleMatchesScope } from './task-policy.js';
+import { policyMatchesTask } from './task-policy.js';
 
 /**
  * Mandatory dual-review gate for sensitive tasks.
@@ -22,6 +22,7 @@ export interface SensitivityAssessment {
 export function assessTaskSensitivity(
   task: Task,
   config: TaskForgeConfig,
+  changedFiles?: readonly string[],
 ): SensitivityAssessment {
   const policy = config.verification.dualReview;
   if (!policy?.enabled) return { sensitive: false, reasons: [] };
@@ -32,11 +33,9 @@ export function assessTaskSensitivity(
     reasons.push('task is explicitly flagged as sensitive');
   }
 
-  for (const taskScope of task.contract.allowedScope ?? []) {
-    for (const sensitiveScope of policy.scopes) {
-      if (ruleMatchesScope(sensitiveScope, taskScope)) {
-        reasons.push(`scope ${taskScope} matches sensitive scope ${sensitiveScope}`);
-      }
+  for (const sensitiveScope of policy.scopes) {
+    if (policyMatchesTask(sensitiveScope, task, changedFiles)) {
+      reasons.push(`change overlaps sensitive scope ${sensitiveScope}`);
     }
   }
 

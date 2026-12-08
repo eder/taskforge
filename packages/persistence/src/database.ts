@@ -78,10 +78,25 @@ const MIGRATIONS: Migration[] = [
       }
     },
   },
+  {
+    version: 2,
+    up(db) {
+      // Reserve readable task ids before asynchronous planning/negotiation
+      // writes task rows. Reservations survive failures so audit ids are not reused.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS task_id_reservations (
+          id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL,
+          FOREIGN KEY(run_id) REFERENCES runs(id) ON DELETE CASCADE
+        );
+      `);
+    },
+  },
 ];
 
 export class TaskForgeDatabase {
   private db: IDatabaseSync;
+  private transactionDepth = 0;
   public readonly dbPath: string;
 
   constructor(dbPath: string = ':memory:') {
@@ -461,6 +476,28 @@ export class TaskForgeDatabase {
 
   public exec(sql: string): void {
     this.db.exec(sql);
+  }
+
+  /** A synchronous write transaction. Nested repository operations use savepoints. */
+  public transaction<T>(operation: () => T): T {
+    const depth = this.transactionDepth;
+    const savepoint = `taskforge_tx_${depth}`;
+    this.db.exec(depth === 0 ? 'BEGIN IMMEDIATE;' : `SAVEPOINT ${savepoint};`);
+    this.transactionDepth++;
+    try {
+      const result = operation();
+      if (result && typeof (result as { then?: unknown }).then === 'function') {
+        throw new Error('Database transactions must be synchronous');
+      }
+      this.db.exec(depth === 0 ? 'COMMIT;' : `RELEASE SAVEPOINT ${savepoint};`);
+      return result;
+    } catch (error) {
+      if (depth === 0) this.db.exec('ROLLBACK;');
+      else this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}; RELEASE SAVEPOINT ${savepoint};`);
+      throw error;
+    } finally {
+      this.transactionDepth--;
+    }
   }
 
   public prepare(sql: string): StatementSync {

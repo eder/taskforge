@@ -37,7 +37,7 @@ describe('RunOrchestrator ExecutionTeam & Collaborative Staffing', () => {
     }
   });
 
-  it('transforms pair routing decision into real 2-agent execution team with distinct assignments', async () => {
+  it.each([1, 2])('runs %i independent pair teams when scheduling can reserve a different provider from the lead', async (taskCount) => {
     const db = new TaskForgeDatabase(':memory:');
     const assignmentRepo = new AssignmentRepository(db);
     const registry = new AgentRegistry(false);
@@ -97,6 +97,7 @@ describe('RunOrchestrator ExecutionTeam & Collaborative Staffing', () => {
     };
 
     const config = getDefaultConfig();
+    config.execution.maxParallelTasks = 2;
     config.verification.tests = false;
     config.verification.lint = false;
     config.verification.typecheck = false;
@@ -122,19 +123,32 @@ describe('RunOrchestrator ExecutionTeam & Collaborative Staffing', () => {
       contract: {
         taskId: 'TASK-PAIR-1',
         objective: 'Implement secure auth',
-        allowedScope: ['**'],
+        allowedScope: ['feature.ts', 'feature.test.ts'],
         forbiddenChanges: [],
         acceptanceCriteria: ['Auth module exported', 'Tests pass'],
       },
     };
     graph.addTask(task);
+    if (taskCount === 2) {
+      graph.addTask({
+        ...task,
+        id: 'TASK-PAIR-2',
+        dependencies: [],
+        contract: { ...task.contract, taskId: 'TASK-PAIR-2', allowedScope: ['taskforge-task-pair-2.txt'] },
+      });
+    }
 
+    const progress: string[] = [];
     const result = await orchestrator.run('Implement secure auth module', {
       preplannedGraph: graph,
+      onProgress: (line) => progress.push(line),
     });
 
     expect(result.status).toBe('completed');
-    expect(result.tasksCompleted).toBe(1);
+    expect(result.tasksCompleted).toBe(taskCount);
+    if (taskCount === 2) {
+      expect(progress.some((line) => line.includes('is busy; running it on claude-reviewer'))).toBe(true);
+    }
 
     // Verify N real assignments were created in the repository
     const allAssignments = assignmentRepo.listByTask('TASK-PAIR-1');
@@ -152,8 +166,8 @@ describe('RunOrchestrator ExecutionTeam & Collaborative Staffing', () => {
     expect(reviewerAssignment?.status).toBe('completed');
 
     // Verify both agents were invoked
-    expect(leadAgent.executedAssignments.length).toBe(1);
-    expect(reviewerAgent.executedAssignments.length).toBe(1);
+    expect(leadAgent.executedAssignments.length).toBe(taskCount);
+    expect(reviewerAgent.executedAssignments.length).toBe(taskCount);
 
     db.close();
   });
@@ -343,7 +357,7 @@ describe('RunOrchestrator ExecutionTeam & Collaborative Staffing', () => {
     db.close();
   });
 
-  it('runs all N agents under a "review" strategy instead of dropping everyone past the first two', async () => {
+  it.each([1, 3])('runs a reviewer-first route without exceeding a global capacity of %i', async (maxParallel) => {
     const db = new TaskForgeDatabase(':memory:');
     const assignmentRepo = new AssignmentRepository(db);
     const registry = new AgentRegistry(false);
@@ -373,10 +387,18 @@ describe('RunOrchestrator ExecutionTeam & Collaborative Staffing', () => {
       },
     ]);
 
-    registry.register(implementer);
-    registry.register(reviewerA);
-    registry.register(reviewerB);
-    registry.register(reviewerC);
+    let activeExecutions = 0;
+    let peakExecutions = 0;
+    for (const agent of [implementer, reviewerA, reviewerB, reviewerC]) {
+      const execute = agent.execute.bind(agent);
+      agent.execute = async (...args) => {
+        activeExecutions++;
+        peakExecutions = Math.max(peakExecutions, activeExecutions);
+        try { return await execute(...args); }
+        finally { activeExecutions--; }
+      };
+      registry.register(agent);
+    }
 
     const reviewRouter: RoutingProvider = {
       id: 'mock-review-router',
@@ -388,16 +410,16 @@ describe('RunOrchestrator ExecutionTeam & Collaborative Staffing', () => {
         teamSize: 4,
         roles: [
           {
-            role: 'implementer',
-            requiredCapabilities: ['canWrite'],
-            objective: 'Implement the feature',
-            preferredAgent: 'impl-agent',
-          },
-          {
             role: 'reviewer',
             requiredCapabilities: ['canRead'],
             objective: 'Review from angle A',
             preferredAgent: 'reviewer-a',
+          },
+          {
+            role: 'implementer',
+            requiredCapabilities: ['canWrite'],
+            objective: 'Implement the feature',
+            preferredAgent: 'impl-agent',
           },
           {
             role: 'reviewer',
@@ -423,6 +445,7 @@ describe('RunOrchestrator ExecutionTeam & Collaborative Staffing', () => {
 
     const config = getDefaultConfig();
     config.collaboration.maxAgentsPerTask = 4;
+    config.execution.maxParallelTasks = maxParallel;
     config.verification.tests = false;
     config.verification.lint = false;
     config.verification.typecheck = false;
@@ -465,6 +488,9 @@ describe('RunOrchestrator ExecutionTeam & Collaborative Staffing', () => {
     expect(reviewerA.executedAssignments.length).toBe(1);
     expect(reviewerB.executedAssignments.length).toBe(1);
     expect(reviewerC.executedAssignments.length).toBe(1);
+
+    expect(peakExecutions).toBeLessThanOrEqual(maxParallel);
+    expect(activeExecutions).toBe(0);
 
     const assignments = assignmentRepo.listByTask('TASK-REVIEW-N');
     expect(assignments.length).toBe(4);

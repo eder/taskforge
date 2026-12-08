@@ -23,7 +23,7 @@ You describe the outcome. TaskForge plans the work, selects agents, creates isol
 
 > [!WARNING]
 > **TaskForge is experimental (beta).** Use it on a test repository, or inside a container or VM, until you trust it.
-> The agents run as your user with **no sandbox**: they can read anything you can read (for example `~/.ssh`, `~/.aws`, your shell history). TaskForge never applies changes to your branch on its own; that is always your command (`/apply`, `tf apply`, `/pr`). See [Safety](#safety-read-this-first) and [SECURITY.md](SECURITY.md).
+> The agents run as your user with **no sandbox**: they can read anything you can read (for example `~/.ssh`, `~/.aws`, your shell history). Orchestrated changes are delivered explicitly (`/apply`, `tf apply`, `/pr`); approved local tools and legacy Direct Mode edits can modify the active working tree. See [Safety](#safety-read-this-first) and [SECURITY.md](SECURITY.md).
 
 ## Quick start
 
@@ -114,7 +114,7 @@ TaskForge routes quick questions and `@agent` directives straight to Direct Mode
 
 - **No sandbox.** Agents are the CLIs you already have (`claude`, `codex`, `agy`) running as your user. TaskForge limits what it forwards to them and what it integrates; it does not stop an agent process from reading files your user can read, and writes outside its worktree are not prevented or detected. Use a test repository, or run TaskForge inside a container or VM, especially with code you did not write.
 - **Container mode.** `docker build -t taskforge .` then, from the project to work on, `scripts/tf-container.sh` runs TaskForge and all its parallel agents in one container that cannot see your host `HOME`. Pass provider keys as `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`; sign-ins done with the host CLIs are not available inside. It does not limit network access or protect the mounted repository (see [SECURITY.md](SECURITY.md)). The image includes Claude Code and Codex; add Antigravity in a derived image.
-- **Nothing reaches your branch by itself.** Work happens in isolated Git worktrees and an integration branch. `/apply`, `tf apply` and `/pr` are separate commands, `/apply` stops when the changes were not fully verified, and `tf undo` reverses an applied run with a revert commit.
+- **Orchestrated delivery is explicit.** Orchestrated work happens in isolated Git worktrees and an integration branch. `/apply`, `tf apply` and `/pr` are separate commands, `/apply` stops when the changes were not fully verified, and `tf undo` reverses an applied run with a revert commit. Approved local tools and legacy Direct Mode edits can modify your active working tree. Read-only agent queries do not commit or discard existing changes.
 - **Spend is capped by default, and teams are off.** The default `economy` profile uses one agent per task and stops starting new tasks after 1,000,000 tokens (`execution.profile: standard` allows an author plus a reviewer and 2,000,000; `thorough` up to three agents and 4,000,000; `execution.tokenBudget: 0` turns the cap off). It only counts usage the agent reports, so also watch your provider's own limits. Every run ends by printing what it used.
 - **Your own approval stays in the loop.** Writable plans are shown before they run, and agents ask before actions that need a permission.
 

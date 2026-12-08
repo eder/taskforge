@@ -16,6 +16,8 @@ import { AgentQuotaTracker, looksLikeAuthFailure } from './quota-tracker.js';
 import { RealCliAgentSession } from './agent-session.js';
 import { parseAgentStreamEvents } from './stream-event-parser.js';
 import { usageFromObject } from './usage-extraction.js';
+import { isReadOnlyAgentContext } from './execution-policy.js';
+import { snapshotReadOnlyWorkspace, type ReadOnlyWorkspaceSnapshot } from './read-only-workspace.js';
 
 export interface CliAdapterOptions {
   binaryPath?: string;
@@ -174,6 +176,7 @@ export abstract class BaseCliAdapter implements AgentAdapter {
       abortSignal: request.abortSignal,
       timeoutMs: request.timeoutMs,
     });
+    if (result.cancelled || request.abortSignal?.aborted) throw new Error(`${this.name} query was cancelled`);
     if (result.timedOut) throw new Error(`${this.name} did not answer within ${Math.round(request.timeoutMs / 1000)}s`);
     if (result.exitCode !== 0 && result.stdout.trim() === '') {
       AgentQuotaTracker.getInstance().recordFailure(this.id, result.stderr);
@@ -223,8 +226,7 @@ export abstract class BaseCliAdapter implements AgentAdapter {
   protected buildPrompt(assignment: AgentAssignment, context: AgentContext): string {
     const originalUserRequest = context.originalUserRequest;
     const hasOriginalUserRequest = Boolean(originalUserRequest?.trim());
-    const readOnly =
-      context.mutationAllowed === false || context.task.forbiddenChanges.includes('*');
+    const readOnly = isReadOnlyAgentContext(context);
 
     // Direct conversational mode (`@claude`, `@codex`, `@agy`, `@all`, `/use`):
     // native agent feel without orchestrated DAG assignment boilerplate, while
@@ -837,6 +839,9 @@ export abstract class BaseCliAdapter implements AgentAdapter {
 
   async execute(assignment: AgentAssignment, context: AgentContext): Promise<AgentResult> {
     const startTime = Date.now();
+    if (context.abortSignal?.aborted) {
+      return { success: false, message: `${this.name} execution was cancelled`, durationMs: 0, completionReason: 'HARNESS_FAILED' };
+    }
     const isAvailable = await this.detect();
     if (!isAvailable) {
       return {
@@ -844,6 +849,21 @@ export abstract class BaseCliAdapter implements AgentAdapter {
         message: `${this.name} CLI ('${this.commandBinary}') is not installed or not in PATH`,
         durationMs: Date.now() - startTime,
       };
+    }
+
+    const readOnly = isReadOnlyAgentContext(context);
+    let beforeWorkspace: ReadOnlyWorkspaceSnapshot | undefined;
+    if (readOnly) {
+      try {
+        beforeWorkspace = await snapshotReadOnlyWorkspace(context.worktreePath);
+      } catch (err) {
+        return {
+          success: false,
+          message: err instanceof Error ? err.message : String(err),
+          durationMs: Date.now() - startTime,
+          completionReason: 'HARNESS_FAILED',
+        };
+      }
     }
 
     let session = this.activeSessions.get(assignment.id);
@@ -892,6 +912,7 @@ export abstract class BaseCliAdapter implements AgentAdapter {
       env: {
         ...context.environment,
         ...this.options.env,
+        ...(readOnly ? { GIT_OPTIONAL_LOCKS: '0' } : {}),
       },
       envPolicy: {
         inherit: false,
@@ -924,32 +945,6 @@ export abstract class BaseCliAdapter implements AgentAdapter {
       },
     });
 
-    const git = new GitService(context.worktreePath);
-    let commitHash: string | undefined;
-    try {
-      const status = await git.getStatus(context.worktreePath);
-      if (!status.isClean) {
-        if (context.mutationAllowed === false) {
-          // Read-only task policy: never commit, and never leave a mutation
-          // behind, regardless of what the provider process attempted.
-          context.onActivity?.(
-            `Blocked by task policy: discarding uncommitted repository changes (${status.uncommittedFiles.length} file(s)) -- mutation is not allowed for this task.`,
-          );
-          await git.discardAllChanges(context.worktreePath);
-          commitHash = status.headCommit;
-        } else {
-          commitHash = await git.stageAndCommit(
-            `feat(${assignment.taskId}): completed by ${this.name}`,
-            context.worktreePath,
-          );
-        }
-      } else {
-        commitHash = status.headCommit;
-      }
-    } catch {
-      // ignore git error if any
-    }
-
     const outcome = this.normalizeOutcome(
       result.stdout,
       result.stderr,
@@ -960,7 +955,38 @@ export abstract class BaseCliAdapter implements AgentAdapter {
 
     // If required actions were denied, the execution cannot be marked successful
     const hasDeniedRequiredActions = outcome.deniedActions.length > 0;
-    const isExecutionSuccessful = result.exitCode === 0 && !hasDeniedRequiredActions;
+    const cancelled = result.cancelled || context.abortSignal?.aborted || Boolean(session?.isCancelled);
+    let workspaceFailure: string | undefined;
+    if (readOnly && beforeWorkspace) {
+      try {
+        const afterWorkspace = await snapshotReadOnlyWorkspace(context.worktreePath);
+        if (afterWorkspace?.fingerprint !== beforeWorkspace.fingerprint) {
+          workspaceFailure = 'Read-only execution changed repository state. Changes were preserved for inspection; no reset, clean, or commit was performed.';
+        }
+      } catch {
+        workspaceFailure = 'Could not verify repository state after read-only execution. Existing changes were preserved.';
+      }
+      if (workspaceFailure) context.onActivity?.(workspaceFailure);
+    }
+    const isExecutionSuccessful = result.exitCode === 0 && !hasDeniedRequiredActions &&
+      !result.timedOut && !cancelled && !workspaceFailure;
+
+    // Never repair a read-only checkout destructively: it may contain the user's
+    // pre-existing staged, unstaged, and untracked work. Incomplete writable work
+    // is retained as evidence without silently committing it either.
+    let commitHash = readOnly && !workspaceFailure ? beforeWorkspace?.head : undefined;
+    if (!readOnly && isExecutionSuccessful) {
+      const git = new GitService(context.worktreePath);
+      try {
+        const status = await git.getStatus(context.worktreePath);
+        commitHash = status.isClean ? status.headCommit : await git.stageAndCommit(
+          `feat(${assignment.taskId}): completed by ${this.name}`,
+          context.worktreePath,
+        );
+      } catch {
+        // Non-Git direct work can still return its provider result.
+      }
+    }
 
     if (isExecutionSuccessful) {
       AgentQuotaTracker.getInstance().recordSuccess(this.id);
@@ -971,13 +997,18 @@ export abstract class BaseCliAdapter implements AgentAdapter {
       );
     }
 
-    const { message, completionReason } = this.classifyExecutionFailure(
+    const classified = this.classifyExecutionFailure(
       outcome,
       result.exitCode,
       result.stdout,
       result.stderr,
       hasDeniedRequiredActions,
     );
+    const message = cancelled ? `${this.name} execution was cancelled` : result.timedOut
+      ? `${this.name} execution timed out after ${Math.round(timeoutMs / 1000)}s`
+      : workspaceFailure ?? classified.message;
+    const completionReason = cancelled || result.timedOut ? 'HARNESS_FAILED' as const
+      : workspaceFailure ? 'ACCEPTANCE_NOT_MET' as const : classified.completionReason;
 
     return {
       success: isExecutionSuccessful,

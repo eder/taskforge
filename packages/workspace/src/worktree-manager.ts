@@ -1,7 +1,7 @@
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { ProcessRunner } from '@taskforge/execution';
-import { WorkspaceCreationError } from '@taskforge/shared';
+import { RepositoryError, WorkspaceCreationError } from '@taskforge/shared';
 import { GitService } from './git-service.js';
 import {
   WorktreePortAllocator,
@@ -161,27 +161,66 @@ export class WorktreeManager {
         fs.mkdirSync(path.dirname(target), { recursive: true });
         const isDir = fs.statSync(src).isDirectory();
         if (isDir && path.basename(rel) === 'node_modules') {
-          fs.mkdirSync(target, { recursive: true });
-          const entries = fs.readdirSync(src, { withFileTypes: true });
-          for (const entry of entries) {
-            if (
-              entry.name.startsWith('.pnpm-task-run-state') ||
-              entry.name.startsWith('.pnpm-workspace-state')
-            ) {
-              continue;
-            }
-            const entrySrc = path.join(src, entry.name);
-            const entryTarget = path.join(target, entry.name);
-            if (fs.existsSync(entryTarget)) continue;
-            const entryType = entry.isDirectory() ? 'dir' : 'file';
-            fs.symlinkSync(entrySrc, entryTarget, entryType);
-          }
+          this.linkNodeModules(src, target, worktreePath);
         } else {
           fs.symlinkSync(src, target, isDir ? 'dir' : 'file');
         }
         await git.ensureLocalExclude(`/${rel.replace(/\\/g, '/')}`);
       } catch {
         // best effort: a missing link only means verification may need its own setup
+      }
+    }
+  }
+
+  /** Keep workspace packages local to the worktree; only installed dependencies are shared. */
+  private linkNodeModules(source: string, target: string, worktreePath: string): void {
+    const canonicalRoot = fs.realpathSync(this.repoRoot);
+    const linkEntry = (src: string, dest: string): void => {
+      const resolved = fs.realpathSync(src);
+      const relative = path.relative(canonicalRoot, resolved);
+      const isWorkspacePath =
+        !path.isAbsolute(relative) &&
+        relative !== '..' &&
+        !relative.startsWith(`..${path.sep}`) &&
+        !relative.split(path.sep).includes('node_modules');
+      // Keep local package links aimed at the candidate even when a target is
+      // absent; never deliberately substitute the main checkout's implementation.
+      const linkTarget = isWorkspacePath ? path.join(worktreePath, relative) : resolved;
+      fs.symlinkSync(linkTarget, dest, fs.statSync(src).isDirectory() ? 'dir' : 'file');
+    };
+
+    fs.mkdirSync(target, { recursive: true });
+    for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
+      if (
+        entry.name.startsWith('.pnpm-task-run-state') ||
+        entry.name.startsWith('.pnpm-workspace-state')
+      ) {
+        continue;
+      }
+      const src = path.join(source, entry.name);
+      const dest = path.join(target, entry.name);
+      if (isTrackedPathPlaceholder(dest)) continue;
+
+      if ((entry.name.startsWith('@') || entry.name === '.bin') && fs.statSync(src).isDirectory()) {
+        // Linking an entire @scope directory would preserve its original
+        // workspace links. Bin shims also need a local basedir to resolve them.
+        fs.mkdirSync(dest, { recursive: true });
+        for (const child of fs.readdirSync(src, { withFileTypes: true })) {
+          const childSrc = path.join(src, child.name);
+          const childDest = path.join(dest, child.name);
+          if (entry.name === '.bin' && child.isFile()) {
+            fs.copyFileSync(childSrc, childDest);
+            fs.chmodSync(childDest, fs.statSync(childSrc).mode);
+          } else {
+            linkEntry(childSrc, childDest);
+          }
+        }
+      } else if (entry.isFile()) {
+        // Metadata is mutable (e.g. pnpm's .modules.yaml); do not let one
+        // worktree's package-manager state overwrite another checkout's state.
+        fs.copyFileSync(src, dest);
+      } else {
+        linkEntry(src, dest);
       }
     }
   }
@@ -315,7 +354,6 @@ export class WorktreeManager {
     deleteBranch: boolean = true,
   ): Promise<void> {
     const key = `${taskId}:${assignmentId}`;
-    this.portAllocator.release(key);
     const info = this.activeWorktrees.get(key);
     const targetPath = this.getWorktreePath(taskId, assignmentId);
     const branchName = info?.branchName ?? `taskforge/${taskId}/${assignmentId}`;
@@ -329,8 +367,15 @@ export class WorktreeManager {
       }),
     );
 
+    if (removeResult.exitCode !== 0 && !force) {
+      throw new RepositoryError(
+        `Refusing to remove worktree at ${targetPath}: ${removeResult.stderr}`,
+        { taskId, assignmentId, targetPath, exitCode: removeResult.exitCode },
+      );
+    }
+
     if (fs.existsSync(targetPath)) {
-      if (force || removeResult.exitCode !== 0) {
+      if (force && this.isManagedPath(targetPath)) {
         fs.rmSync(targetPath, { recursive: true, force: true });
         await withWorktreeLock(this.repoRoot, () =>
           ProcessRunner.run({
@@ -350,6 +395,7 @@ export class WorktreeManager {
       }).catch(() => {});
     }
 
+    this.portAllocator.release(key);
     this.activeWorktrees.delete(key);
   }
 

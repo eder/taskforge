@@ -49,6 +49,7 @@ import { CoordinatorAgent } from './coordinator-agent.js';
 import { AutoCoordinatorClient, type FetchLike } from './model-client.js';
 import { PolicyGate, listChildGitRepos } from './policy-gate.js';
 import { createLocalWorkspaceTools } from './tools-local.js';
+import { getReadOnlyGitStatus } from './read-only-git.js';
 import { createReadOnlyMultiAgentTools } from './tools-readonly-agents.js';
 import { createWorktreeAndDeliveryTools } from './tools-worktree.js';
 import {
@@ -216,7 +217,6 @@ export class AgenticShell {
   private lastDynamicContextFields?: Record<string, string>;
   private activeTerminalUI?: V2TerminalUI;
   private lastKnownBranch = 'no-git';
-  private readonly verifiedHeadCommits = new Set<string>();
 
   constructor(private readonly options: AgenticShellOptions = {}) {
     this.repoRoot = options.repoRoot ?? process.cwd();
@@ -280,9 +280,7 @@ export class AgenticShell {
       });
 
     const tools = [
-      ...createLocalWorkspaceTools(this.gitService, {
-        onVerificationCommandPassed: (cmd) => this.recordVerifiedHeadIfClean(cmd),
-      }),
+      ...createLocalWorkspaceTools(this.gitService),
       ...createReadOnlyMultiAgentTools(this.agentRegistry, this.healthMonitor, this.smartTelemetry),
       ...createWorktreeAndDeliveryTools({
         repoRoot: this.repoRoot,
@@ -295,7 +293,6 @@ export class AgenticShell {
         buildOrchestrator: (configOverride) => this.buildOrchestrator(configOverride),
         healthMonitor: this.healthMonitor,
         smartTelemetry: this.smartTelemetry,
-        isHeadVerified: (headCommit) => this.verifiedHeadCommits.has(headCommit),
       }),
       ...createSessionContinuityTools({
         repoRoot: this.repoRoot,
@@ -359,20 +356,6 @@ export class AgenticShell {
     }
   }
 
-  /** Records the current clean HEAD commit as verified after a passing test/lint/build command so worktrees skip duplicate preflight. */
-  private async recordVerifiedHeadIfClean(command: string): Promise<void> {
-    if (!this.inRepo) return;
-    if (!/\b(?:test|vitest|jest)\b/i.test(command)) return;
-    try {
-      const status = await this.gitService.getStatus(this.repoRoot, ['.taskforge']);
-      if (status.isClean && status.headCommit && status.headCommit !== 'EMPTY_TREE') {
-        this.verifiedHeadCommits.add(status.headCommit);
-      }
-    } catch {
-      // ignore
-    }
-  }
-
   private resolveDbPath(): string {
     const raw = this.config.execution.databasePath;
     if (raw === ':memory:' || path.isAbsolute(raw)) return raw;
@@ -425,7 +408,7 @@ export class AgenticShell {
   private async updateHandoffFile(messages: readonly CoordinatorMessage[]): Promise<void> {
     if (!this.inRepo) return;
     try {
-      const status = await this.gitService.getStatus(this.repoRoot).catch(() => undefined);
+      const status = await getReadOnlyGitStatus(this.repoRoot).catch(() => undefined);
       const tfBranches = (await this.gitService.listLocalBranches(this.repoRoot).catch(() => [])).filter((b) =>
         b.startsWith('taskforge/'),
       );
@@ -646,7 +629,7 @@ export class AgenticShell {
     await this.refreshRepoState();
     const [reports, gitStatus, localBranches] = await Promise.all([
       AgentDetector.detect(this.agentRegistry.list()),
-      this.inRepo ? this.gitService.getStatus(this.repoRoot).catch(() => undefined) : Promise.resolve(undefined),
+      this.inRepo ? getReadOnlyGitStatus(this.repoRoot).catch(() => undefined) : Promise.resolve(undefined),
       this.inRepo ? this.gitService.listLocalBranches(this.repoRoot).catch(() => []) : Promise.resolve([] as string[]),
     ]);
 
@@ -734,7 +717,7 @@ export class AgenticShell {
     const [brain, reports, status] = await Promise.all([
       this.modelClient.describe(),
       AgentDetector.detect(this.agentRegistry.list()),
-      this.inRepo ? this.gitService.getStatus(this.repoRoot).catch(() => undefined) : Promise.resolve(undefined),
+      this.inRepo ? getReadOnlyGitStatus(this.repoRoot).catch(() => undefined) : Promise.resolve(undefined),
     ]);
     const quota = AgentQuotaTracker.getInstance();
 
@@ -804,7 +787,7 @@ export class AgenticShell {
     const w = this.healthMonitor.getWorkerUsage();
 
     if (this.inRepo) {
-      const status = await this.gitService.getStatus(this.repoRoot).catch(() => undefined);
+      const status = await getReadOnlyGitStatus(this.repoRoot).catch(() => undefined);
       if (status?.currentBranch) {
         this.lastKnownBranch = status.currentBranch;
       }
@@ -953,18 +936,15 @@ export class AgenticShell {
         timeoutMs: 120_000,
         abortSignal,
       });
-      if (res.exitCode === 0 && /\bgit\b.*\binit\b/i.test(cmd)) {
+      const succeeded = res.exitCode === 0 && !res.timedOut && !res.cancelled;
+      if (succeeded && /\bgit\b.*\binit\b/i.test(cmd)) {
         await this.gitService.ensureLocalExclude('.taskforge/').catch(() => {});
-      }
-      if (res.exitCode === 0) {
-        await this.recordVerifiedHeadIfClean(cmd);
       }
       await this.refreshRepoState();
       const combined = [res.stdout, res.stderr].filter((s) => s.trim()).join('\n').trim();
-      const badge =
-        res.exitCode === 0
-          ? `${colors.green}✔ exit 0${colors.reset}`
-          : `${colors.red}✖ exit ${res.exitCode}${colors.reset}`;
+      const badge = succeeded
+        ? `${colors.green}✔ exit 0${colors.reset}`
+        : `${colors.red}✖ ${res.timedOut ? 'timed out' : res.cancelled ? 'cancelled' : `exit ${res.exitCode}`}${colors.reset}`;
       return [
         `${colors.brand}✦ Shell${colors.reset} ${colors.dim}${cmd}${colors.reset}  ${badge} ${colors.dim}(${((Date.now() - start) / 1000).toFixed(1)}s)${colors.reset}`,
         combined

@@ -135,6 +135,56 @@ describe('OllamaAdapter (Agentic Tool-Calling & Structured Coordinator)', () => 
     expect(events.map((e) => e.type)).toEqual(['file_read', 'file_edit', 'agent_message']);
   });
 
+  it('rejects a new file below an outward symlink without changing the external directory', async () => {
+    const wt = createTempWorktree();
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-ollama-outside-'));
+    cleanups.push(() => fs.rmSync(outside, { recursive: true, force: true }));
+    fs.symlinkSync(outside, path.join(wt, 'link'), 'dir');
+    let rejection = '';
+    const mock = await startMockOllamaServer((_reqPath, body) => {
+      const messages = body.messages as Array<{ role: string; content: string }>;
+      const result = messages.find((message) => message.role === 'tool');
+      if (!result) {
+        return { json: { message: { role: 'assistant', tool_calls: [
+          { function: { name: 'write_file', arguments: { path: 'link/new/file.txt', content: 'outside' } } },
+        ] } } };
+      }
+      rejection = result.content;
+      return { json: { message: { role: 'assistant', content: 'The requested path was rejected.' } } };
+    });
+    cleanups.push(mock.close);
+    await new OllamaAdapter({ baseUrl: mock.url }).execute(baseAssignment, makeContext(wt, true));
+    expect(rejection).toMatch(/symlink.*escapes/i);
+    expect(fs.readdirSync(outside)).toEqual([]);
+  });
+
+  it('keeps a report task read-only even when mutationAllowed is true', async () => {
+    const wt = createTempWorktree();
+    let rejection = '';
+    const mock = await startMockOllamaServer((_reqPath, body) => {
+      const tools = body.tools as Array<{ function: { name: string } }>;
+      expect(tools.map((tool) => tool.function.name)).not.toContain('write_file');
+      const result = (body.messages as Array<{ role: string; content: string }>).find((message) => message.role === 'tool');
+      if (!result) {
+        return { json: { message: { role: 'assistant', tool_calls: [
+          { function: { name: 'write_file', arguments: { path: 'unexpected.txt', content: 'mutation' } } },
+        ] } } };
+      }
+      rejection = result.content;
+      return { json: { message: { role: 'assistant', content: 'Read-only report.' } } };
+    });
+    cleanups.push(mock.close);
+    await new OllamaAdapter({ baseUrl: mock.url }).execute(baseAssignment, {
+      ...makeContext(wt, true),
+      task: {
+        objective: 'Analyze only', allowedScope: [], forbiddenChanges: [],
+        acceptanceCriteria: [], dependencies: [], completionMode: 'report',
+      },
+    });
+    expect(rejection).toContain('disabled in read-only mode');
+    expect(fs.existsSync(path.join(wt, 'unexpected.txt'))).toBe(false);
+  });
+
   it('enforces read-only mode and blocks path traversal outside the worktree', async () => {
     const wt = createTempWorktree();
     const seenToolResults: string[] = [];
@@ -174,7 +224,7 @@ describe('OllamaAdapter (Agentic Tool-Calling & Structured Coordinator)', () => 
     const res = await adapter.execute(baseAssignment, makeContext(wt, false));
     expect(res.success).toBe(true);
     expect(seenToolResults[0]).toContain('disabled in read-only mode');
-    expect(seenToolResults[1]).toContain('escapes the allowed worktree boundary');
+    expect(seenToolResults[1]).toMatch(/escapes.*boundary/);
     expect(fs.existsSync(path.join(wt, 'hack.ts'))).toBe(false);
   });
 

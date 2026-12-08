@@ -2,6 +2,7 @@ import * as path from 'node:path';
 import { Command } from 'commander';
 import {
   loadConfig,
+  generateRunId,
   resolveOpenAIApiKey,
   resolveOpenAIBaseUrl,
   resolveRouterModel,
@@ -835,7 +836,7 @@ export function createCli(): Command {
         }
 
         const headCommit = await gitService.getHeadCommit();
-        const runId = `run-${Date.now()}`;
+        const runId = generateRunId();
         console.log(`Starting TaskForge run: ${runId}`);
         console.log(`Base commit: ${headCommit.slice(0, 7)}`);
 
@@ -850,7 +851,7 @@ export function createCli(): Command {
         const workspaceRepo = new WorkspaceRepository(db);
 
         const goal = goalRepo.create({
-          id: `goal-${Date.now()}`,
+          id: `goal-${runId}`,
           description: goalText ?? 'Deterministic goal execution',
           repository: repoRoot,
         });
@@ -858,7 +859,11 @@ export function createCli(): Command {
         runRepo.create(runId, goal.id);
 
         // Task ids are global keys in the database: never reuse one from an earlier run.
-        const taskId = `TASK-${String(new TaskRepository(db).maxNumericTaskId() + 1).padStart(2, '0')}`;
+        const taskId = taskRepo.transaction(() => {
+          const id = `TASK-${String(taskRepo.maxNumericTaskId() + 1).padStart(2, '0')}`;
+          taskRepo.reserveIds([id], runId);
+          return id;
+        });
         const agentRegistry = new AgentRegistry(true, config.agents);
         const preferredAgentMapping: Record<string, string> = {};
         if (options?.fake) {

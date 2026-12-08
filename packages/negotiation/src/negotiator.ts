@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { TaskPreflightResult, TaskNegotiationError } from '@taskforge/shared';
 import { Task, TaskGraph } from '@taskforge/core';
-import { EventRepository, TaskForgeDatabase } from '@taskforge/persistence';
+import { EventRepository, TaskForgeDatabase, TaskRepository } from '@taskforge/persistence';
 import { AgentAdapter } from '@taskforge/agents';
 
 export interface PreflightEvaluator {
@@ -345,27 +345,14 @@ export class NegotiationManager {
 
     if (this.db) {
       const now = new Date().toISOString();
-      // Ensure parent task exists in tasks table before inserting preflight record
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO tasks (
-            id, run_id, goal_id, title, description, type, status,
-            contract_json, rework_count, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          task.id,
-          runId,
-          task.goalId || 'goal-default',
-          task.title,
-          task.description,
-          task.type,
-          task.status,
-          JSON.stringify(task.contract),
-          task.reworkCount ?? 0,
-          now,
-          now,
-        );
+      // A preflight must only attach to its own run's task. Never ignore an
+      // id collision: doing so would put this run's evidence under another run.
+      const tasks = new TaskRepository(this.db);
+      const existing = tasks.get(task.id);
+      if (existing && existing.runId !== runId) {
+        throw new Error(`Task id ${task.id} already belongs to another run`);
+      }
+      if (!existing) tasks.create({ ...task, runId, dependencies: [] });
 
       this.db
         .prepare(

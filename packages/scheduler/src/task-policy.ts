@@ -28,6 +28,38 @@ export function ruleMatchesScope(ruleScope: string, taskScope: string): boolean 
   return false;
 }
 
+/**
+ * Review/check policy uses possible overlap, not ownership containment. Broad
+ * or unspecified writable scope may touch every protected directory.
+ */
+export function policyScopesOverlap(ruleScope: string, taskScope: string): boolean {
+  if (isWildcardScope(ruleScope) || isWildcardScope(taskScope)) return true;
+  const prefix = (value: string): string => {
+    let scope = normalizeScope(value);
+    if (DEFAULT_CASE_INSENSITIVE_FS) scope = scope.toLowerCase();
+    const wildcard = scope.search(/[*?]/);
+    if (wildcard === -1) return scope;
+    const head = scope.slice(0, wildcard);
+    return head.slice(0, Math.max(0, head.lastIndexOf('/')));
+  };
+  const rule = prefix(ruleScope);
+  const task = prefix(taskScope);
+  return !rule || !task || rule === task || rule.startsWith(`${task}/`) || task.startsWith(`${rule}/`);
+}
+
+/** Actual changed paths take precedence once available; planning stays conservative. */
+export function policyMatchesTask(
+  ruleScope: string,
+  task: Task,
+  changedFiles?: readonly string[],
+): boolean {
+  if (changedFiles && changedFiles.length > 0) {
+    return changedFiles.some((file) => scopeAllowsPath([ruleScope], file));
+  }
+  const scopes = task.contract.allowedScope ?? [];
+  return scopes.length === 0 || scopes.some((scope) => policyScopesOverlap(ruleScope, scope));
+}
+
 function specificity(scope: string): number {
   return normalizeScope(scope).replace(/[*?]/g, '').length;
 }
@@ -67,22 +99,27 @@ export function allowedWritersForTask(
 export function verificationCommandsForTask(
   task: Task,
   config: TaskForgeConfig,
+  changedFiles?: readonly string[],
 ): string[] | undefined {
   const commands = new Set(config.verification.commands ?? []);
-  const scopes = task.contract.allowedScope ?? [];
-
-  for (const taskScope of scopes) {
-    const matches = (config.verification.scopedCommands ?? [])
-      .filter((rule) => ruleMatchesScope(rule.scope, taskScope))
-      .sort((a, b) => specificity(b.scope) - specificity(a.scope));
-
-    if (matches.length === 0) continue;
-    const mostSpecific = specificity(matches[0].scope);
-    for (const rule of matches.filter((item) => specificity(item.scope) === mostSpecific)) {
+  const rules = config.verification.scopedCommands ?? [];
+  if (changedFiles && changedFiles.length > 0) {
+    // Resolve specificity per file. A longer rule for one file must not
+    // suppress the checks required by another directory in the same change.
+    for (const file of changedFiles) {
+      const matches = rules.filter((rule) => scopeAllowsPath([rule.scope], file));
+      const mostSpecific = Math.max(...matches.map((rule) => specificity(rule.scope)));
+      for (const rule of matches.filter((rule) => specificity(rule.scope) === mostSpecific)) {
+        for (const command of rule.commands) commands.add(command);
+      }
+    }
+  } else {
+    // Before execution, every overlapping rule can apply. In particular a
+    // repository-wide plan must not drop all scoped checks.
+    for (const rule of rules.filter((rule) => policyMatchesTask(rule.scope, task))) {
       for (const command of rule.commands) commands.add(command);
     }
   }
-
   return commands.size > 0 ? [...commands] : undefined;
 }
 

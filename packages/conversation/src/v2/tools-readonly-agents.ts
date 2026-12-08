@@ -279,6 +279,7 @@ export function createReadOnlyMultiAgentTools(
         };
         const context: AgentContext = {
           worktreePath: ctx.repoRoot,
+          mutationAllowed: false,
           task: {
             objective: fullPrompt,
             allowedScope: [],

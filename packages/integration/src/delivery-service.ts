@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { DeliveryError } from '@taskforge/shared';
-import { GitService } from '@taskforge/workspace';
+import { GitService, type GitStatus } from '@taskforge/workspace';
 import { slugifyGoal } from '@taskforge/git-workflow';
 import { EventRepository, RunRepository } from '@taskforge/persistence';
 
@@ -109,6 +109,14 @@ export class DeliveryService {
       .map((line) => line.slice(3).trim());
   }
 
+  private async restoreCheckout(status: GitStatus): Promise<void> {
+    if (status.currentBranch === 'HEAD') {
+      await this.gitService.exec(['checkout', '--detach', status.headCommit], this.repoRoot);
+    } else {
+      await this.gitService.checkout(status.currentBranch, this.repoRoot);
+    }
+  }
+
   async preflight(runId: string): Promise<ApplyPreflightResult> {
     const delivery = this.requireDelivery(runId);
     if (!(await this.gitService.branchExists(delivery.targetBranch))) {
@@ -158,7 +166,7 @@ export class DeliveryService {
         }
       } finally {
         if (needsCheckout) {
-          await this.gitService.checkout(originalBranch, this.repoRoot);
+          await this.restoreCheckout(status);
         }
       }
     }
@@ -233,7 +241,7 @@ export class DeliveryService {
       );
     } finally {
       if (needsCheckout) {
-        await this.gitService.checkout(originalBranch, this.repoRoot);
+        await this.restoreCheckout(status);
       }
     }
 
@@ -309,7 +317,7 @@ export class DeliveryService {
       }
       revertCommit = (await git.exec(['rev-parse', 'HEAD'], this.repoRoot)).trim();
     } finally {
-      if (needsCheckout) await git.checkout(originalBranch, this.repoRoot).catch(() => undefined);
+      if (needsCheckout) await this.restoreCheckout(status).catch(() => undefined);
     }
 
     this.runRepo.mergeMetadata(runId, {

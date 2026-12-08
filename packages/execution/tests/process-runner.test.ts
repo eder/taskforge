@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { ProcessRunner } from '../src/process-runner.js';
 import { sanitizeEnvironment } from '../src/env-sanitizer.js';
+import { getEventListeners } from 'node:events';
 
 describe('Execution - Environment Sanitizer', () => {
   it('filters out sensitive variables and keeps allowlisted ones', () => {
@@ -79,5 +80,14 @@ describe('Execution - ProcessRunner', () => {
     });
 
     expect(result.cancelled).toBe(true);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('removes completed-process abort listeners from a reusable run signal', async () => {
+    const controller = new AbortController();
+    const result = await ProcessRunner.run({ command: process.execPath, args: ['-e', 'process.exit(0)'], abortSignal: controller.signal });
+    expect(result.exitCode).toBe(0);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+    controller.abort();
   });
 });

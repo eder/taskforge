@@ -85,45 +85,7 @@ export class PermissionEngine {
     }
 
     if (category === 'commands') {
-      const cmd = (resource ? `${operation} ${resource}` : operation).toLowerCase();
-      if (cmd.includes('sudo') || cmd.includes('doas') || cmd.includes('su -')) {
-        return this.config.commands.sudo;
-      }
-      if (
-        cmd.includes('test') ||
-        cmd.includes('vitest') ||
-        cmd.includes('jest') ||
-        cmd.includes('pytest')
-      ) {
-        return this.config.commands.tests;
-      }
-      if (
-        cmd.includes('lint') ||
-        cmd.includes('eslint') ||
-        cmd.includes('prettier') ||
-        cmd.includes('typecheck')
-      ) {
-        return this.config.commands.lint;
-      }
-      if (
-        cmd.includes('install') ||
-        cmd.includes('add') ||
-        cmd.includes('pnpm add') ||
-        cmd.includes('npm i') ||
-        cmd.includes('pip install')
-      ) {
-        return this.config.commands.package_install;
-      }
-      if (
-        cmd.includes('curl') ||
-        cmd.includes('wget') ||
-        cmd.includes('http') ||
-        cmd.includes('fetch') ||
-        cmd.includes('ping')
-      ) {
-        return this.config.commands.network;
-      }
-      return this.config.fallback;
+      return this.evaluateCommand(operation, resource);
     }
 
     if (category === 'git') {
@@ -146,6 +108,52 @@ export class PermissionEngine {
       return this.config.fallback;
     }
 
+    return this.config.fallback;
+  }
+
+  private evaluateCommand(operation: string, resource?: string): PermissionDecision {
+    // A provider may send a command as `operation`, or a descriptive operation
+    // ("run tests", "execute") with the actual command in `resource`. Never
+    // classify a description, URL, or argument by incidental substrings.
+    const executables = new Set([
+      'sudo', 'doas', 'su', 'curl', 'wget', 'ping', 'fetch', 'git',
+      'npm', 'pnpm', 'yarn', 'bun', 'npx', 'pip', 'pip3', 'python', 'python3',
+      'vitest', 'jest', 'pytest', 'eslint', 'prettier', 'tsc', 'node', 'go', 'cargo',
+    ]);
+    const operationExecutable = operation.trim().split(/[ \t]+/)[0];
+    const command = resource
+      ? executables.has(operationExecutable) ? `${operation} ${resource}` : resource
+      : operation;
+    // Compound shell syntax is not one permission. Unsupported syntax must go
+    // through the fallback instead of inheriting the first command's approval.
+    if (/[\r\n;&|`$<>"'\\(){}[\]*?!#]/.test(command)) return this.config.fallback;
+    const [executable, ...args] = command.trim().split(/[ \t]+/);
+    if (['sudo', 'doas', 'su'].includes(executable)) return this.config.commands.sudo;
+    if (['curl', 'wget', 'ping', 'fetch'].includes(executable)) return this.config.commands.network;
+    if (['vitest', 'jest', 'pytest'].includes(executable)) return this.config.commands.tests;
+    if (['eslint', 'prettier', 'tsc'].includes(executable)) return this.config.commands.lint;
+    if (['python', 'python3'].includes(executable) && args[0] === '-m') {
+      if (args[1] === 'pytest') return this.config.commands.tests;
+      if (args[1] === 'pip' && args[2] === 'install') return this.config.commands.package_install;
+    }
+    if ((executable === 'node' && args[0] === '--test') ||
+        (['go', 'cargo'].includes(executable) && args[0] === 'test')) return this.config.commands.tests;
+    if (['pip', 'pip3'].includes(executable) && args[0] === 'install') return this.config.commands.package_install;
+    if (executable === 'npx') return this.config.commands.package_install;
+    if (['npm', 'pnpm', 'yarn', 'bun'].includes(executable)) {
+      if (['install', 'i', 'ci', 'add', 'exec', 'dlx', 'x'].includes(args[0])) return this.config.commands.package_install;
+      const script = args[0] === 'run' ? args[1] : args[0];
+      if (/^test(?::[a-zA-Z0-9_-]+)?$/.test(script ?? '')) return this.config.commands.tests;
+      if (/^(?:lint|typecheck)(?::[a-zA-Z0-9_-]+)?$/.test(script ?? '')) return this.config.commands.lint;
+    }
+    if (executable === 'git') {
+      if (args[0] === 'push') {
+        return args.some((arg) => arg === '-f' || arg.startsWith('--force'))
+          ? this.config.git.force_push : this.config.git.push;
+      }
+      if (args[0] === 'merge' && args.includes('main')) return this.config.git.merge_main;
+      if (args[0] === 'commit') return this.config.git.commit;
+    }
     return this.config.fallback;
   }
 
