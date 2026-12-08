@@ -257,6 +257,14 @@ deliver_work (diff / apply / open_pr) or tf apply / tf pr
 
 A completed run does not silently merge itself into `main`.
 
+## Native repository graph and durable lessons
+
+The V2 coordinator can use **`code_graph_query`** to search the local SQLite repository graph, inspect an individual file, compute reverse dependencies (including barrel reexports and tests), or find a shortest dependency path. Graph outputs remain compact (maximum 2,400 characters) and feed targeted file reading and non-overlapping worktree scopes. The indexer supports Git-tracked and untracked files and resolves internal monorepo packages without a cloud search service.
+
+TaskForge also exposes **`read_project_memory`** and **`record_project_memory`** for durable lessons in `.taskforge/memory.md`. Memory is project data, not a permission source. Plan mode can read but cannot record, remove or clear entries; code mode follows PolicyGate approval for model-proposed writes. `/memory` manages entries directly from the terminal in code mode. Memory writes are atomic, bounded and protected against concurrent writers. Existing local Graphify skills or `graphify-out/graph.json` artifacts are detected passively, without Python or new runtime dependencies.
+
+See [Code Graph and Work Memory](docs/modern-agent-cli.md#native-code-graph-and-work-memory) for usage and security guarantees.
+
 ## Interactive command reference (`tf`)
 
 | Command | Purpose |
@@ -277,6 +285,7 @@ A completed run does not silently merge itself into `main`.
 | `/cost` | Show reported coordinator/worker usage, prompt-cache hit rate, and USD estimate |
 | `/runs` | List recent multi-agent worktree runs |
 | `/recover` | Inspect saved project context from TaskForge and supported agent histories |
+| `/memory` | View project lessons; in code mode use `/memory add`, `remove`, or `clear` |
 | `/auto [on\|off]` | Toggle automatic approval; plan mode and hard guards still apply |
 | `/undo` | Revert the latest applied TaskForge run; requires code mode |
 | `/compact` | Semantically compact older coordinator context and save the new snapshot |
