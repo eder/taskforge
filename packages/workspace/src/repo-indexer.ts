@@ -573,7 +573,19 @@ export class RepositoryIndexer {
     const isIndexable = (rel: string): boolean => {
       try {
         const stat = fs.lstatSync(resolveSafeWorkspacePath(this.repoRoot, rel));
-        return stat.isFile() && !stat.isSymbolicLink() && stat.size <= MAX_FILE_BYTES;
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_FILE_BYTES) return false;
+        // Unindexed binary files are not graph additions. Otherwise they would
+        // force a full rebuild on every search turn.
+        if (!existing.has(rel)) {
+          const fd = fs.openSync(resolveSafeWorkspacePath(this.repoRoot, rel),
+            fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+          try {
+            const bytes = Buffer.alloc(Math.min(stat.size, MAX_FILE_BYTES));
+            const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
+            if (bytes.subarray(0, length).includes(0)) return false;
+          } finally { fs.closeSync(fd); }
+        }
+        return true;
       } catch { return false; }
     };
     const graphChanged =
@@ -639,7 +651,14 @@ export class RepositoryIndexer {
 
         let raw: Buffer;
         try {
-          raw = fs.readFileSync(fullPath);
+          const fd = fs.openSync(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+          try {
+            const current = fs.fstatSync(fd);
+            if (!current.isFile() || current.size > MAX_FILE_BYTES) throw new Error('Unsafe file');
+            raw = Buffer.alloc(current.size);
+            const length = fs.readSync(fd, raw, 0, raw.length, 0);
+            if (length !== raw.length) throw new Error('File changed during indexing');
+          } finally { fs.closeSync(fd); }
         } catch {
           skippedFiles += 1;
           continue;
