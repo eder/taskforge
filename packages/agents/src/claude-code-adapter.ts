@@ -5,6 +5,7 @@ import {
 
 import { BaseCliAdapter, CliAdapterOptions } from './base-cli-adapter.js';
 import { parseClaudeAuthStatus, type AuthStatus } from './auth-status.js';
+import { isReadOnlyAgentContext } from './execution-policy.js';
 import {
   parseClaudeStructuredOutput,
   type StructuredQueryRequest,
@@ -83,7 +84,7 @@ export class ClaudeCodeAdapter extends BaseCliAdapter {
         a.includes('skip-permissions'),
     );
     if (chosenByUser || !context) return args;
-    const readOnly = context.mutationAllowed === false || context.task.forbiddenChanges.includes('*');
+    const readOnly = isReadOnlyAgentContext(context);
     if (readOnly) return args;
     // The prompt follows `-p`, so the flags go before it.
     insertBeforePrompt(['--permission-mode', 'acceptEdits']);
