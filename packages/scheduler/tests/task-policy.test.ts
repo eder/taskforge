@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { getDefaultConfig } from '@taskforge/shared';
 import { Task } from '@taskforge/core';
-import { allowedWritersForTask, commandsForVerificationTask, verificationCommandsForTask } from '../src/task-policy.js';
+import { allowedWritersForTask, commandsForVerificationTask, verificationCommandsForTask, policyScopesOverlap } from '../src/task-policy.js';
 
 function task(scope: string[]): Task {
   return {
@@ -125,5 +125,41 @@ describe('filesOutsideScope case-sensitivity', () => {
         { caseInsensitive: false },
       ),
     ).toEqual(['.github/pull_request_template.md']);
+  });
+});
+
+
+describe('review and verification scope overlap', () => {
+  it('includes every potentially affected rule for broad or unspecified scope', () => {
+    const config = getDefaultConfig();
+    config.verification.commands = ['git diff --check'];
+    config.verification.scopedCommands = [
+      { scope: 'src/auth/**', commands: ['npm run test:auth'] },
+      { scope: 'db/migrations/**', commands: ['npm run test:migrations'] },
+    ];
+    for (const scopes of [['*'], ['**'], ['.'], []]) {
+      expect(verificationCommandsForTask(task(scopes), config)).toEqual([
+        'git diff --check', 'npm run test:auth', 'npm run test:migrations',
+      ]);
+    }
+    expect(policyScopesOverlap('src/auth/**', 'src/**')).toBe(true);
+    expect(policyScopesOverlap('src/auth/**', 'docs/**')).toBe(false);
+  });
+
+  it('selects checks for actual changed files in every protected directory', () => {
+    const config = getDefaultConfig();
+    config.verification.commands = [];
+    config.verification.scopedCommands = [
+      { scope: 'src/**', commands: ['npm run test:src'] },
+      { scope: 'src/auth/**', commands: ['npm run test:auth'] },
+      { scope: 'db/migrations/**', commands: ['npm run test:migrations'] },
+    ];
+    expect(verificationCommandsForTask(task(['*']), config, [
+      'src/auth/login.ts', 'db/migrations/001.sql',
+    ])).toEqual(['npm run test:auth', 'npm run test:migrations']);
+    expect(verificationCommandsForTask(task(['*']), config, ['docs/README.md'])).toBeUndefined();
+    // Changes outside the planned scope still require protection, even if
+    // repository scope enforcement is separately disabled by the user.
+    expect(verificationCommandsForTask(task(['docs/**']), config, ['src/auth/login.ts'])).toEqual(['npm run test:auth']);
   });
 });

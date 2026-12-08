@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import type { AgentAdapter, AgentActivityTracker, AgentRegistry } from '@taskforge/agents';
 import { AgentDetector } from '@taskforge/agents';
 import { ProcessRunner } from '@taskforge/execution';
@@ -16,7 +18,7 @@ import {
   appendImageContextToPrompt,
   resolveFileMentionsInPrompt,
 } from './file-mention-completer.js';
-import type { DirectCheckpointManager } from './direct-checkpoint.js';
+import { DirectCheckpointManager } from './direct-checkpoint.js';
 import type { DirectTelemetryStore } from './direct-telemetry.js';
 import { formatProjectMemoryForPrompt } from './project-memory.js';
 import type { SpecialtyRouter } from './specialty-router.js';
@@ -551,6 +553,12 @@ export class DirectAgentRunner {
       mutationAllowed && this.checkpointManager
         ? await this.checkpointManager.capture(prompt, adapters[0].id)
         : undefined;
+    if (mutationAllowed && this.checkpointManager && !preTurnCheckpoint && this.checkpointManager.getLastCaptureError()) {
+      return {
+        formatted: `${colors.red}✖ Cannot run direct edit without a lossless checkpoint.${colors.reset} ${this.checkpointManager.getLastCaptureError() ?? 'Git checkpoint capture failed.'}`,
+        outcomes: [],
+      };
+    }
 
     this.memory.record({
       kind: 'user',
@@ -1229,9 +1237,9 @@ export class DirectAgentRunner {
         let diffStat = '';
         if (commitHash && commitHash !== baseCommit) {
           const namesRaw = await wtGit
-            .exec(['diff', '--name-only', `${baseCommit}..${commitHash}`], wt.path)
+            .exec(['diff', '--name-only', '-z', `${baseCommit}..${commitHash}`], wt.path)
             .catch(() => '');
-          filesChanged = namesRaw.split('\n').map((l) => l.trim()).filter(Boolean);
+          filesChanged = namesRaw.split('\0').filter(Boolean);
           diffStat = await wtGit
             .exec(['diff', '--stat', `${baseCommit}..${commitHash}`], wt.path)
             .catch(() => '');
@@ -1448,6 +1456,16 @@ export class DirectAgentRunner {
     ].join('\n');
   }
 
+  private async assertCompetitiveCheckoutReady(git: GitService): Promise<void> {
+    const gitDir = path.resolve(this.repoRoot, await git.exec(['rev-parse', '--git-dir'], this.repoRoot));
+    const operation = [
+      'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'MERGE_HEAD', 'sequencer', 'rebase-merge', 'rebase-apply',
+    ].find((marker) => fs.existsSync(path.join(gitDir, marker)));
+    if (operation) {
+      throw new Error('Finish or abort the existing Git operation before applying a competitive edit.');
+    }
+  }
+
   public async applyCompetitiveCandidate(
     pending: PendingCompetitiveEdit,
     indexOneBased: number,
@@ -1461,22 +1479,41 @@ export class DirectAgentRunner {
     }
 
     const git = this.gitService ?? new GitService(this.repoRoot);
-    const checkpoint = this.checkpointManager
-      ? await this.checkpointManager.capture(`competitive apply: ${pending.prompt}`, candidate.agentId)
-      : undefined;
     try {
-      await git.exec(['cherry-pick', '--no-commit', candidate.commitHash], this.repoRoot);
-      if (checkpoint) {
-        this.checkpointManager?.annotateFilesTouched(checkpoint.id, candidate.filesChanged);
-      }
+      await this.assertCompetitiveCheckoutReady(git);
     } catch (err) {
-      if (checkpoint) {
-        await this.checkpointManager?.discard(checkpoint.id);
-      }
       const msg = err instanceof Error ? err.message : String(err);
-      return `${colors.red}✖ Could not apply candidate #${candidate.index} (${candidate.agentName}) cleanly:${colors.reset} ${msg}\n  ${colors.dim}Temporary worktrees are kept; resolve conflicts or /back to discard.${colors.reset}`;
+      return `${colors.red}✖ Could not apply candidate #${candidate.index}:${colors.reset} ${msg}`;
+    }
+    const checkpointManager = this.checkpointManager ?? new DirectCheckpointManager(this.repoRoot, git);
+    const checkpoint = await checkpointManager.capture(`competitive apply: ${pending.prompt}`, candidate.agentId);
+    if (!checkpoint) {
+      return `${colors.red}✖ Could not capture a checkpoint; candidate was not applied.${colors.reset} ${checkpointManager.getLastCaptureError() ?? 'Git checkpoint capture failed.'}`;
+    }
+    try {
+      // The candidate can contain multiple commits. Apply the complete tree
+      // delta that was compared and verified, not only its last commit.
+      const tree = await git.getTreeHash(candidate.commitHash, this.repoRoot);
+      const cumulativeCommit = await git.commitTree(
+        tree,
+        candidate.baseCommit,
+        `competitive apply: ${pending.prompt.slice(0, 80)}`,
+        this.repoRoot,
+      );
+      await git.exec(['cherry-pick', '--no-commit', cumulativeCommit], this.repoRoot);
+      checkpointManager.annotateFilesTouched(checkpoint.id, candidate.filesChanged);
+    } catch (err) {
+      await git.exec(['cherry-pick', '--quit'], this.repoRoot).catch(() => {});
+      const restored = await checkpointManager.restoreLatest(checkpoint.id);
+      this.onStateChanged?.();
+      const msg = err instanceof Error ? err.message : String(err);
+      const recovery = restored.success
+        ? 'Your working tree and staged changes were restored.'
+        : `Rollback failed: ${restored.error}. Checkpoint ${checkpoint.id} (${checkpoint.refName}) is retained for recovery.`;
+      return `${colors.red}✖ Could not apply candidate #${candidate.index} (${candidate.agentName}) cleanly:${colors.reset} ${msg}\n  ${colors.dim}${recovery} Temporary worktrees are kept.${colors.reset}`;
     }
 
+    if (!this.checkpointManager) await checkpointManager.discard(checkpoint.id);
     await this.discardCompetitiveEdit(pending);
     this.memory.record({
       kind: 'agent',
@@ -1509,33 +1546,50 @@ export class DirectAgentRunner {
       return `${colors.red}✖ Specify at least one file pick (e.g. mix src/a.ts:#1 src/b.ts:#2).${colors.reset}`;
     }
     const git = this.gitService ?? new GitService(this.repoRoot);
-    const checkpoint = this.checkpointManager
-      ? await this.checkpointManager.capture(`hybrid competitive mix: ${pending.prompt}`, 'mix')
-      : undefined;
-
-    const appliedSummary: string[] = [];
-    const touchedFiles: string[] = [];
+    const selections: Array<{ file: string; candidate: CompetitiveEditCandidate }> = [];
     try {
+      await this.assertCompetitiveCheckoutReady(git);
+      // Validate the complete selection before touching the user's checkout.
       for (const pick of picks) {
-        const cand = pending.candidates.find((c) => c.index === pick.candidateIndex);
-        if (!cand || !cand.commitHash) {
+        const candidate = pending.candidates.find((c) => c.index === pick.candidateIndex);
+        if (!candidate?.commitHash) {
           throw new Error(`Candidate #${pick.candidateIndex} has no commit for "${pick.file}".`);
         }
-        await git.exec(['checkout', cand.commitHash, '--', pick.file], this.repoRoot);
-        appliedSummary.push(`${pick.file} ← #${cand.index} (${cand.agentName})`);
-        touchedFiles.push(pick.file);
-      }
-      if (checkpoint) {
-        this.checkpointManager?.annotateFilesTouched(checkpoint.id, touchedFiles);
+        const objectType = await git.exec(['cat-file', '-t', `${candidate.commitHash}:${pick.file}`], this.repoRoot);
+        if (objectType !== 'blob') throw new Error(`"${pick.file}" is not a file in candidate #${candidate.index}.`);
+        selections.push({ file: pick.file, candidate });
       }
     } catch (err) {
-      if (checkpoint) {
-        await this.checkpointManager?.discard(checkpoint.id);
-      }
       const msg = err instanceof Error ? err.message : String(err);
       return `${colors.red}✖ Could not apply hybrid file picks:${colors.reset} ${msg}`;
     }
 
+    const checkpointManager = this.checkpointManager ?? new DirectCheckpointManager(this.repoRoot, git);
+    const checkpoint = await checkpointManager.capture(`hybrid competitive mix: ${pending.prompt}`, 'mix');
+    if (!checkpoint) {
+      return `${colors.red}✖ Could not capture a checkpoint; hybrid file picks were not applied.${colors.reset} ${checkpointManager.getLastCaptureError() ?? 'Git checkpoint capture failed.'}`;
+    }
+
+    const appliedSummary: string[] = [];
+    const touchedFiles: string[] = [];
+    try {
+      for (const { file, candidate } of selections) {
+        await git.exec(['--literal-pathspecs', 'checkout', candidate.commitHash!, '--', file], this.repoRoot);
+        appliedSummary.push(`${file} ← #${candidate.index} (${candidate.agentName})`);
+        touchedFiles.push(file);
+      }
+      checkpointManager.annotateFilesTouched(checkpoint.id, touchedFiles);
+    } catch (err) {
+      const restored = await checkpointManager.restoreLatest(checkpoint.id);
+      this.onStateChanged?.();
+      const msg = err instanceof Error ? err.message : String(err);
+      const recovery = restored.success
+        ? 'Your working tree and staged changes were restored.'
+        : `Rollback failed: ${restored.error}. Checkpoint ${checkpoint.id} (${checkpoint.refName}) is retained for recovery.`;
+      return `${colors.red}✖ Could not apply hybrid file picks:${colors.reset} ${msg}\n  ${colors.dim}${recovery}${colors.reset}`;
+    }
+
+    if (!this.checkpointManager) await checkpointManager.discard(checkpoint.id);
     await this.discardCompetitiveEdit(pending);
     this.memory.record({
       kind: 'agent',
@@ -1551,7 +1605,7 @@ export class DirectAgentRunner {
     return [
       `${colors.green}✔${colors.reset} Applied hybrid file selection to your working tree:`,
       ...appliedSummary.map((s) => `  • ${colors.cyan}${s}${colors.reset}`),
-      `  ${colors.dim}Temporary competitive worktrees cleaned up.${checkpoint ? ` Checkpoint ${checkpoint.id} saved (/undo to revert).` : ''}${colors.reset}`,
+      `  ${colors.dim}Temporary competitive worktrees cleaned up.${this.checkpointManager ? ` Checkpoint ${checkpoint.id} saved (/undo to revert).` : ''}${colors.reset}`,
     ].join('\n');
   }
 
@@ -1644,6 +1698,12 @@ export class DirectAgentRunner {
         allowWrite && this.checkpointManager
           ? await this.checkpointManager.capture(`pipeline: ${prompt}`, adapter.id)
           : undefined;
+      if (allowWrite && this.checkpointManager && !preCheckpoint && this.checkpointManager.getLastCaptureError()) {
+        return {
+          formatted: `${colors.red}✖ Cannot start a writing pipeline without a lossless checkpoint.${colors.reset} ${this.checkpointManager.getLastCaptureError() ?? 'Git checkpoint capture failed.'}`,
+          outcomes,
+        };
+      }
       const beforeDirty = allowWrite ? await snapshotDirtyFiles(this.repoRoot, git) : new Set<string>();
 
       let stagePrompt = prompt;
