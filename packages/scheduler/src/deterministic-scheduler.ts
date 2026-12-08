@@ -761,10 +761,9 @@ export class DeterministicScheduler {
     worktreePath: string,
   ): Promise<boolean> {
     if (!commitHash || !taskProducesChanges(task)) return false;
-    if ((verificationCommandsForTask(task, this.ctx.config) ?? []).length > 0) return false;
-    return isDocumentationOnlyChange(
-      await this.changedFilesSinceTaskStart(task, commitHash, worktreePath),
-    );
+    const changedFiles = await this.changedFilesSinceTaskStart(task, commitHash, worktreePath);
+    if ((verificationCommandsForTask(task, this.ctx.config, changedFiles) ?? []).length > 0) return false;
+    return isDocumentationOnlyChange(changedFiles);
   }
 
   /**
@@ -865,8 +864,11 @@ export class DeterministicScheduler {
     | { decision: 'unavailable'; reason: string; block: boolean }
   > {
     const { config, runId, eventRepo, assignmentRepo, worktreeManager } = this.ctx;
-    const assessment = assessTaskSensitivity(task, config);
     const { candidateCommit, taskBaseCommit } = params;
+    const changedFiles = candidateCommit
+      ? await this.changedFilesSinceTaskStart(task, candidateCommit, this.ctx.repoRoot)
+      : undefined;
+    const assessment = assessTaskSensitivity(task, config, changedFiles);
     if (
       !assessment.sensitive ||
       !taskProducesChanges(task) ||
@@ -942,6 +944,9 @@ export class DeterministicScheduler {
       },
     };
 
+    // The author's provider execution is finished. Also release a provisional
+    // task slot when reviewing a reused candidate that did not run an author.
+    this.concurrency.release(task.id);
     try {
       const result = await executeGovernedAssignment({
         runId,
@@ -964,8 +969,7 @@ export class DeterministicScheduler {
         interactionGateway: this.ctx.interactionGateway,
         activityTracker: this.ctx.activityTracker,
         streamBus: this.ctx.streamBus,
-        // Deliberately outside the concurrency pool: the implementer's slot is
-        // still held, so waiting for another slot here could deadlock.
+        concurrency: this.concurrency,
         graph: this.ctx.graph,
         communicationBus: this.ctx.communicationBus,
         sessionRegistry: this.ctx.sessionRegistry,
@@ -1757,7 +1761,9 @@ export class DeterministicScheduler {
                 worktreePath: verifyPath,
                 config,
                 taskType: task.type,
-                explicitCommands: verificationCommandsForTask(task, config),
+                explicitCommands: verificationCommandsForTask(
+                  task, config, await this.changedFilesSinceTaskStart(task, res.commitHash, verifyPath),
+                ),
                 documentationOnlyChange: await this.isDocumentationOnly(task, res.commitHash, verifyPath),
               })
             : ({ passed: true, checks: [] } as VerificationResult));
@@ -2469,7 +2475,9 @@ export class DeterministicScheduler {
               worktreePath: wt.path,
               config,
               taskType: task.type,
-              explicitCommands: verificationCommandsForTask(task, config),
+              explicitCommands: verificationCommandsForTask(
+                task, config, await this.changedFilesSinceTaskStart(task, agentResult.commitHash, wt.path),
+              ),
               documentationOnlyChange: await this.isDocumentationOnly(
                 task,
                 agentResult.commitHash,

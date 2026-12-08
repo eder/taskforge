@@ -7,7 +7,6 @@ import { AssignmentGraph, SynthesisCoordinator } from '@taskforge/collaboration'
 import { RoutingDecision, SelectedAgentAssignment, AgentSelector, RoleRequest } from '@taskforge/router';
 import { executeGovernedAssignment } from './governed-assignment.js';
 import { SchedulerContext } from './deterministic-scheduler.js';
-import { TeamMemberReservation } from './concurrency-manager.js';
 import { CompletionGate, resolveCompletionPolicy } from './completion-gate.js';
 import { classifyTeamMemberFailure } from './failure-classification.js';
 
@@ -52,6 +51,11 @@ export async function executeExecutionTeam(
   routing: RoutingDecision,
   selected: SelectedAgentAssignment[],
 ): Promise<TeamExecutionResult> {
+  // Routing may reorder the lead (review) or the scheduler may reserve an
+  // alternative provider while spreading tasks. The actual members must own
+  // their slots, rather than wait on a provisional slot held by this team.
+  ctx.concurrency?.release(task.id);
+
   const maxAgents = ctx.config.collaboration?.maxAgentsPerTask ?? 3;
   if (selected.length > maxAgents) {
     ctx.onProgress?.(
@@ -464,17 +468,6 @@ async function runReviewTeam(
       .join(', ')}`,
   );
 
-  // Reserve concurrency capacity for all reviewers
-  if (ctx.concurrency) {
-    const reservations: TeamMemberReservation[] = reviewerChain.map((r) => ({
-      taskId: task.id,
-      assignmentId: r.assignment.id,
-      agentId: r.selection.agent.id,
-    }));
-    const priority = computeTaskPriority(task, ctx.graph);
-    await ctx.concurrency.waitForTeamSlots(reservations, ctx.abortSignal, priority, task.id);
-  }
-
   // 3. Run all reviewers independently on the implementer's commit in detached worktrees
   const allFindings: ReviewFinding[] = [];
   const reviewerOutputs: string[] = [];
@@ -692,16 +685,6 @@ async function runConcurrentTeam(
   const quotaTracker = AgentQuotaTracker.getInstance();
 
   const runnable = asgnGraph.getRunnableAssignments(completed);
-  if (ctx.concurrency && runnable.length > 0) {
-    const reservations: TeamMemberReservation[] = runnable.map((a) => ({
-      taskId: task.id,
-      assignmentId: a.id,
-      agentId: a.agentId,
-    }));
-    const priority = computeTaskPriority(task, ctx.graph);
-    await ctx.concurrency.waitForTeamSlots(reservations, ctx.abortSignal, priority, task.id);
-  }
-
   await Promise.all(
     runnable.map(async (asgn) => {
       const roleRequest = roleRequestByAgentAndRole.get(`${asgn.agentId}::${asgn.role}`);
@@ -1101,16 +1084,6 @@ async function runCompetitiveTeam(
       .map((c) => c.selection.agent.name)
       .join(', ')}`,
   );
-
-  if (ctx.concurrency && candidates.length > 0) {
-    const reservations: TeamMemberReservation[] = candidates.map((c) => ({
-      taskId: task.id,
-      assignmentId: c.assignment.id,
-      agentId: c.selection.agent.id,
-    }));
-    const priority = computeTaskPriority(task, ctx.graph);
-    await ctx.concurrency.waitForTeamSlots(reservations, ctx.abortSignal, priority, task.id);
-  }
 
   const attempts = await Promise.all(
     candidates.map(async (candidate) => ({

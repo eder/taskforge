@@ -186,7 +186,6 @@ export async function executeGovernedAssignment(
     const priority =
       ctx.priority ?? (ctx.graph ? computeTaskPriority(task, ctx.graph) : (task.priority ?? 0));
     await ctx.concurrency.waitForSlot(agent.id, task.id, abortSignal, assignment.id, priority);
-    ctx.concurrency.acquire(assignment.id, agent.id, task.id);
   }
 
   if (ctx.communicationBus) {
