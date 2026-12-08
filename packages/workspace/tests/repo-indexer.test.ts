@@ -275,6 +275,32 @@ export const ok = Boolean(verifyJwtToken);
     } finally { fs.rmSync(external, { force: true }); }
   });
 
+  it('handles import cycles without revisiting the starting file', () => {
+    fs.mkdirSync(path.join(tmpDir, 'src/cycle'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src/cycle/a.ts'), "import { b } from './b.js';\nexport const a = b;\n");
+    fs.writeFileSync(path.join(tmpDir, 'src/cycle/b.ts'), "import { a } from './a.js';\nexport const b = a;\n");
+    const indexer = new RepositoryIndexer(tmpDir, { databasePath: ':memory:' });
+    try {
+      indexer.index();
+      const hits = indexer.getAffected('src/cycle/a.ts', { maxDepth: 3 });
+      expect(hits.map((hit) => hit.path)).toEqual(['src/cycle/b.ts']);
+      expect(hits.some((hit) => hit.path === 'src/cycle/a.ts')).toBe(false);
+    } finally { indexer.close(); }
+  });
+
+  it('never runs a Git core.fsmonitor callback during file discovery', () => {
+    const callback = path.join(tmpDir, 'fsmonitor-callback.sh');
+    const markerPath = path.join(tmpDir, '.taskforge', 'fsmonitor-was-called');
+    fs.writeFileSync(callback, '#!/bin/sh\nmkdir -p .taskforge\ntouch .taskforge/fsmonitor-was-called\n');
+    fs.chmodSync(callback, 0o755);
+    execFileSync('git', ['config', 'core.fsmonitor', callback], { cwd: tmpDir });
+    const indexer = new RepositoryIndexer(tmpDir, { databasePath: ':memory:' });
+    try {
+      indexer.index();
+      expect(fs.existsSync(markerPath)).toBe(false);
+    } finally { indexer.close(); }
+  });
+
   it('recognizes test file patterns and extracts Rust/Go symbols', () => {
     expect(isTestFilePath('src/auth.test.ts')).toBe(true);
     expect(isTestFilePath('tests/test_login.py')).toBe(true);
