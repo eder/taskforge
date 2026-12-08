@@ -73,8 +73,11 @@ export function createCodeGraphTools(): ToolDefinition[] {
         const depth = args.maxDepth as number | undefined;
         if (args.action === 'search') {
           const context = indexer.buildContextForGoal(args.query as string, { limit: limit ?? 6 });
+          const matches = args.includeTests === true
+            ? indexer.search(args.query as string, { limit: limit ?? 6, includeTests: true })
+            : context.matches;
           const lines = ['Code Graph Search (' + JSON.stringify(args.query) + ', ' + stats.indexedFiles + ' indexed files):'];
-          for (const [i, hit] of context.matches.entries()) {
+          for (const [i, hit] of matches.entries()) {
             lines.push((i + 1) + '. ' + hit.path + ' [score ' + hit.score + ']');
             if (hit.symbols.length) lines.push('  symbols: ' + hit.symbols.slice(0, 5).join(', '));
             if (hit.importedBy.length) lines.push('  importedBy: ' + hit.importedBy.slice(0, 3).join(', '));
