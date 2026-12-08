@@ -294,15 +294,44 @@ export function stripCodeComments(content: string, ext: string): string {
   return out;
 }
 
+/** Mask template-literal text so a line reading "import ..." inside a string is not parsed as code. */
+function maskTemplateBodies(source: string): string {
+  let output = '';
+  let state: 'code' | 'single' | 'double' | 'template' = 'code';
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (state === 'template') {
+      if (ch === '\\' && i + 1 < source.length) {
+        output += '  '; i++; continue;
+      }
+      if (ch === String.fromCharCode(96)) { output += ' '; state = 'code'; }
+      else output += ch === '\n' ? '\n' : ' ';
+      continue;
+    }
+    output += ch;
+    if (ch === '\\' && state !== 'code' && i + 1 < source.length) {
+      output += source[++i]; continue;
+    }
+    if (state === 'single' && ch === "'") state = 'code';
+    else if (state === 'double' && ch === '"') state = 'code';
+    else if (state === 'code') {
+      if (ch === "'") state = 'single';
+      else if (ch === '"') state = 'double';
+      else if (ch === String.fromCharCode(96)) state = 'template';
+    }
+  }
+  return output;
+}
+
 export function extractModuleEdges(content: string, ext: string): Array<{ specifier: string; kind: CodeGraphEdgeKind }> {
-  const clean = stripCodeComments(content, ext);
+  const clean = maskTemplateBodies(stripCodeComments(content, ext));
   const result = new Map<string, CodeGraphEdgeKind>();
   const add = (specifier: string | undefined, kind: CodeGraphEdgeKind) => {
     if (!specifier?.trim()) return;
     if (kind === 'reexport' || !result.has(specifier)) result.set(specifier, kind);
   };
   if (['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'].includes(ext)) {
-    const reexport = /^\s*export\s+(?:\*\s*(?:as\s+[\w$]+\s*)?|(?:type\s+)?\{[^}\n]*\}\s*)from\s*['"]([^'"\n]+)['"]/gm;
+    const reexport = /^\s*export\s+(?:\*\s*(?:as\s+[\w$]+\s*)?|(?:type\s+)?\{[^}]{0,500}\}\s*)from\s*['"]([^'"\n]+)['"]/gm;
     const staticImport = /^\s*import\s+(?:type\s+)?(?:(?:[\w$*{},\s]+?)\s+from\s*)?['"]([^'"\n]+)['"]/gm;
     const dynamicImport = /\b(?:require|import)\(\s*['"]([^'"\n]+)['"]\s*\)/g;
     for (const [regex, kind] of [[reexport, 'reexport'], [staticImport, 'import'], [dynamicImport, 'import']] as const) {
