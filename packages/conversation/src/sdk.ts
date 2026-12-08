@@ -1,7 +1,8 @@
 import { PassThrough } from 'node:stream';
 import type { TaskForgeConfig } from '@taskforge/shared';
 import { TaskForgeDatabase } from '@taskforge/persistence';
-import { InteractiveShell, type ShellOptions } from './interactive-shell.js';
+import { AgenticShell, type AgenticShellOptions } from './v2/agentic-shell.js';
+import type { CoordinatorModelClient } from './v2/types.js';
 import { loadLivingPlan, type LivingPlan } from './living-plan.js';
 import { addProjectMemoryEntry, loadProjectMemory, type ProjectMemoryEntry } from './project-memory.js';
 import { LocalWebCockpitServer } from './local-web-cockpit.js';
@@ -10,48 +11,42 @@ export interface TaskForgeClientOptions {
   repoRoot?: string;
   config?: TaskForgeConfig;
   database?: TaskForgeDatabase;
-  smartDirectDispatch?: boolean;
+  modelClient?: CoordinatorModelClient;
+  autoApprove?: boolean;
+  freshSession?: boolean;
 }
 
 /**
- * Programmatic TypeScript SDK (`@taskforge/conversation` / `@taskforge/sdk`)
- * allowing scripts, CI pipelines, and internal tools to drive TaskForge's
- * multi-agent pipelines, Debate Councils, Living Plans, checkpoints, and
- * durable project memory in a few lines of TypeScript.
+ * Programmatic TypeScript SDK (`@taskforge/conversation`) powered by the TaskForge v2
+ * AgenticShell kernel, allowing scripts, CI pipelines, MCP servers, and local web cockpits
+ * to drive TaskForge cleanly in a few lines of TypeScript.
  */
 export class TaskForgeClient {
-  public readonly shell: InteractiveShell;
+  public readonly shell: AgenticShell;
   public readonly repoRoot: string;
-  private readonly ownedDb?: TaskForgeDatabase;
 
   constructor(options: TaskForgeClientOptions = {}) {
     this.repoRoot = options.repoRoot ?? process.cwd();
-    const shellOpts: ShellOptions = {
+    const shellOpts: AgenticShellOptions = {
       repoRoot: this.repoRoot,
       config: options.config,
       database: options.database,
+      modelClient: options.modelClient,
+      autoApprove: options.autoApprove,
+      freshSession: options.freshSession,
       output: new PassThrough(),
-      interactive: false,
-      smartDirectDispatch: options.smartDirectDispatch ?? true,
     };
-    this.shell = new InteractiveShell(shellOpts);
+    this.shell = new AgenticShell(shellOpts);
   }
 
-  /** Sends any prompt, `@agent` directive, `@a -> @b` pipeline, or `/command`. */
+  /** Sends any natural-language goal, `!cmd` shell shortcut, or v2 `/command`. */
   public async run(input: string, abortSignal?: AbortSignal): Promise<string> {
     return this.shell.handleInput(input, abortSignal);
   }
 
-  /** Convenes a 3-round Multi-Agent Solution Debate Council. */
-  public async council(problem: string, agents?: string[]): Promise<string> {
-    const prefix = agents?.length ? `${agents.map((a) => `@${a}`).join(' ')} ` : '';
-    return this.shell.handleInput(`/council ${prefix}${problem}`);
-  }
-
-  /** Creates or inspects a domain-agnostic Living Plan (`.taskforge/plan.md`). */
-  public async blueprint(goal?: string): Promise<{ output: string; plan?: LivingPlan }> {
-    const output = await this.shell.handleInput(goal ? `/blueprint ${goal}` : '/blueprint');
-    return { output, plan: loadLivingPlan(this.repoRoot) };
+  /** Inspects the workspace Living Plan (`.taskforge/plan.md`) if present. */
+  public getBlueprint(): LivingPlan | undefined {
+    return loadLivingPlan(this.repoRoot);
   }
 
   /** Reads or appends durable cross-agent project memory (`.taskforge/memory.md`). */
@@ -63,17 +58,16 @@ export class TaskForgeClient {
     addProjectMemoryEntry(this.repoRoot, fact, category);
   }
 
-  /** Undoes the latest Direct Mode edit checkpoint or applied run. */
+  /** Safely reverts the latest applied TaskForge run. */
   public async undo(): Promise<string> {
     return this.shell.handleInput('/undo');
   }
 
   /** Starts the strictly-local Web Cockpit (`127.0.0.1`) attached to this workspace. */
   public async startLocalUi(port?: number): Promise<LocalWebCockpitServer> {
-    const db = (this.shell as unknown as { db: TaskForgeDatabase }).db;
     const server = new LocalWebCockpitServer({
       repoRoot: this.repoRoot,
-      db,
+      db: this.shell.getDatabase(),
       port,
       onAction: async (action) => {
         if (action === 'undo') {
@@ -88,6 +82,6 @@ export class TaskForgeClient {
   }
 
   public close(): void {
-    this.ownedDb?.close();
+    this.shell.close();
   }
 }

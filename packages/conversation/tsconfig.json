@@ -12,7 +12,6 @@
     { "path": "../workspace" },
     { "path": "../execution" },
     { "path": "../agents" },
-    { "path": "../operator" },
     { "path": "../planner" },
     { "path": "../negotiation" },
     { "path": "../router" },
