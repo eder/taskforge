@@ -166,8 +166,8 @@ const session = new AgentSession({
   tools: [
     ...createLocalWorkspaceTools(new GitService(repoRoot)),
     ...createProjectContextTools(),
-  ...createCodeGraphTools(),
-  ...createProjectMemoryTools(),
+    ...createCodeGraphTools(),
+    ...createProjectMemoryTools(),
   ],
   buildSystemPrompt: () =>
     'Inspect the project, use tools for evidence, and maintain a concise plan.',
