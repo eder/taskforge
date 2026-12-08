@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as http from 'node:http';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { GitService } from '@taskforge/workspace';
 import { RunRepository, TaskForgeDatabase } from '@taskforge/persistence';
@@ -25,6 +26,13 @@ export interface ParsedDiffFile {
   additions: number;
   deletions: number;
   lines: string[];
+}
+
+const MAX_ACTION_BODY_BYTES = 64 * 1024;
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(body));
 }
 
 export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
@@ -88,8 +96,12 @@ export class LocalWebCockpitServer {
   private readonly git: GitService;
   private readonly directTelemetry: DirectTelemetryStore;
   private readonly specialtyRouter: SpecialtyRouter;
+  private readonly actionToken = randomBytes(32).toString('hex');
 
   constructor(private readonly options: LocalWebCockpitOptions) {
+    if (options.host && options.host !== '127.0.0.1') {
+      throw new Error('Local Web Cockpit must bind to 127.0.0.1.');
+    }
     this.host = options.host ?? '127.0.0.1';
     this.git = options.gitService ?? new GitService(options.repoRoot);
     this.directTelemetry = new DirectTelemetryStore(options.db);
@@ -143,7 +155,11 @@ export class LocalWebCockpitServer {
     if (this.server) return { url: this.url, port: this.boundPort };
 
     this.server = http.createServer((req, res) => {
-      void this.handleRequest(req, res);
+      void this.handleRequest(req, res).catch(() => {
+        if (res.writableEnded || res.destroyed) return;
+        if (!res.headersSent) sendJson(res, 500, { ok: false, message: 'Local cockpit request failed' });
+        else res.end();
+      });
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -200,11 +216,23 @@ export class LocalWebCockpitServer {
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+    res.setHeader('Cache-Control', 'no-store');
+    // Loopback binding does not prevent browser requests from other websites or
+    // DNS rebinding. Reject unexpected hosts/origins before serving even a token.
+    if (req.headers.host !== new URL(this.url).host ||
+        (req.headers.origin !== undefined && req.headers.origin !== this.url) ||
+        req.headers['sec-fetch-site'] === 'cross-site') {
+      sendJson(res, 403, { ok: false, message: 'Untrusted cockpit origin or host' });
+      return;
+    }
     const parsed = new URL(req.url || '/', `http://${this.host}:${this.boundPort || 80}`);
 
     if (req.method === 'GET' && parsed.pathname === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(renderCockpitHtml());
+      res.end(renderCockpitHtml(this.actionToken));
       return;
     }
 
@@ -238,19 +266,57 @@ export class LocalWebCockpitServer {
     }
 
     if (req.method === 'POST' && parsed.pathname === '/api/action') {
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(Buffer.from(chunk));
-      let body: { action?: string; payload?: Record<string, unknown> } = {};
-      try {
-        body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, message: 'Invalid JSON body' }));
+      const suppliedToken = req.headers['x-taskforge-token'];
+      if (typeof suppliedToken !== 'string' || !/^[a-f0-9]{64}$/.test(suppliedToken) ||
+          !timingSafeEqual(Buffer.from(suppliedToken), Buffer.from(this.actionToken))) {
+        sendJson(res, 403, { ok: false, message: 'Missing or invalid cockpit action token' });
         return;
       }
+      if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+        sendJson(res, 415, { ok: false, message: 'Actions require application/json' });
+        return;
+      }
+      const tooLarge = () => {
+        res.setHeader('Connection', 'close');
+        sendJson(res, 413, { ok: false, message: 'Action body is too large' });
+        req.resume();
+      };
+      if (Number(req.headers['content-length'] ?? 0) > MAX_ACTION_BODY_BYTES) {
+        tooLarge();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let length = 0;
+      for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+        const buffer = Buffer.from(chunk);
+        length += buffer.length;
+        if (length > MAX_ACTION_BODY_BYTES) {
+          tooLarge();
+          return;
+        }
+        chunks.push(buffer);
+      }
+      let parsedBody: unknown;
+      try {
+        parsedBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {
+        sendJson(res, 400, { ok: false, message: 'Invalid JSON body' });
+        return;
+      }
+      if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+        sendJson(res, 400, { ok: false, message: 'Action body must be an object' });
+        return;
+      }
+      const body = parsedBody as { action?: unknown; payload?: unknown };
+      if (typeof body.action !== 'string' || !body.action || body.action.length > 64 ||
+          (body.payload !== undefined && (!body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload)))) {
+        sendJson(res, 400, { ok: false, message: 'Invalid action or payload' });
+        return;
+      }
+      const payload = (body.payload ?? {}) as Record<string, unknown>;
 
-      if (body.action === 'memory_add' && typeof body.payload?.text === 'string' && body.payload.text.trim()) {
-        const saved = addProjectMemoryEntry(this.options.repoRoot, body.payload.text.trim(), 'preference');
+      if (body.action === 'memory_add' && typeof payload.text === 'string' && payload.text.trim()) {
+        const saved = addProjectMemoryEntry(this.options.repoRoot, payload.text.trim(), 'preference');
         void this.broadcastState();
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, message: `Saved memory #${saved.entry.id}` }));
@@ -258,7 +324,7 @@ export class LocalWebCockpitServer {
       }
 
       if (this.options.onAction && typeof body.action === 'string') {
-        const result = await this.options.onAction(body.action, body.payload ?? {});
+        const result = await this.options.onAction(body.action, payload);
         void this.broadcastState();
         res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));
@@ -275,11 +341,12 @@ export class LocalWebCockpitServer {
   }
 }
 
-function renderCockpitHtml(): string {
+function renderCockpitHtml(actionToken: string): string {
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<meta name="taskforge-action-token" content="${actionToken}" />
 <title>TaskForge Local Cockpit</title>
 <style>
   :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --dim:#8b949e; --accent:#58a6ff; --green:#3fb950; --red:#f85149; --yellow:#d29922; }
@@ -320,9 +387,10 @@ function renderCockpitHtml(): string {
 <main id="app"><div class="card">Loading local state…</div></main>
 <script>
 let state = null, diffData = null, tab = 'overview';
+const actionToken = document.querySelector('meta[name="taskforge-action-token"]').content;
 function setTab(t, el){ tab = t; document.querySelectorAll('nav button').forEach(b=>b.classList.remove('active')); el.classList.add('active'); if(t==='diff') fetchDiff(); render(); }
 async function fetchDiff(){ const r = await fetch('/api/diff'); diffData = await r.json(); render(); }
-async function addMemory(){ const inp = document.getElementById('mem-input'); if(!inp||!inp.value.trim()) return; await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'memory_add',payload:{text:inp.value.trim()}})}); inp.value=''; }
+async function addMemory(){ const inp = document.getElementById('mem-input'); if(!inp||!inp.value.trim()) return; await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-TaskForge-Token':actionToken},body:JSON.stringify({action:'memory_add',payload:{text:inp.value.trim()}})}); inp.value=''; }
 function esc(s){ return String(s||'').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
 function render(){
   if(!state) return;

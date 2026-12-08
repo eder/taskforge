@@ -96,7 +96,10 @@ describe('Waves J–M: Local Web Cockpit, Port Isolation, Peer Mailbox, Hybrid M
 
         const htmlRes = await fetch(`${url}/`);
         expect(htmlRes.status).toBe(200);
-        expect(await htmlRes.text()).toContain('TaskForge Local Cockpit');
+        const html = await htmlRes.text();
+        expect(html).toContain('TaskForge Local Cockpit');
+        const actionToken = /name="taskforge-action-token" content="([a-f0-9]+)"/.exec(html)?.[1];
+        expect(actionToken).toBeTruthy();
 
         const stateRes = await fetch(`${url}/api/state`);
         const state = (await stateRes.json()) as { branch: string; workingDiffFiles: Array<{ file: string; additions: number }> };
@@ -109,7 +112,7 @@ describe('Waves J–M: Local Web Cockpit, Port Isolation, Peer Mailbox, Hybrid M
 
         const actRes = await fetch(`${url}/api/action`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-TaskForge-Token': actionToken! },
           body: JSON.stringify({ action: 'memory_add', payload: { text: 'Use strict TS everywhere' } }),
         });
         expect(actRes.status).toBe(200);
