@@ -46,8 +46,6 @@ export interface WorktreeToolsDeps {
   buildOrchestrator: (configOverride?: TaskForgeConfig) => RunOrchestrator;
   healthMonitor?: SessionHealthMonitor;
   smartTelemetry?: AgentTelemetryProvider;
-  /** Returns true if the current HEAD commit already passed baseline checks in this session (skips duplicate preflight). */
-  isHeadVerified?: (headCommit: string) => boolean;
 }
 
 const PROJECT_MANIFESTS = [
@@ -492,9 +490,7 @@ export function createWorktreeAndDeliveryTools(deps: WorktreeToolsDeps): ToolDef
       const requestedMaxParallel =
         typeof args.maxParallel === 'number' && Number.isFinite(args.maxParallel)
           ? Math.min(6, Math.max(1, Math.floor(args.maxParallel)))
-          : rawTasksArray.length > 1
-            ? Math.min(4, rawTasksArray.length)
-            : undefined;
+          : undefined;
 
       const preplannedGraph =
         rawTasksArray.length > 0
@@ -549,7 +545,7 @@ export function createWorktreeAndDeliveryTools(deps: WorktreeToolsDeps): ToolDef
             agentsCopy[id] = {
               ...prev,
               enabled: true,
-              maxParallel: Math.max(prev.maxParallel ?? 1, requestedMaxParallel),
+              maxParallel: requestedMaxParallel,
             };
           }
         }
@@ -558,7 +554,7 @@ export function createWorktreeAndDeliveryTools(deps: WorktreeToolsDeps): ToolDef
           execution: {
             ...baseConfig.execution,
             ...(requestedMaxParallel
-              ? { maxParallelTasks: Math.max(baseConfig.execution.maxParallelTasks, requestedMaxParallel) }
+              ? { maxParallelTasks: requestedMaxParallel }
               : {}),
           },
           collaboration: {
@@ -580,18 +576,6 @@ export function createWorktreeAndDeliveryTools(deps: WorktreeToolsDeps): ToolDef
         };
       }
 
-      const headCommit = repoStatus?.headCommit;
-      const skipPreflight = Boolean(
-        headCommit &&
-        headCommit !== 'EMPTY_TREE' &&
-        deps.isHeadVerified?.(headCommit),
-      );
-      if (skipPreflight) {
-        ctx.onProgress?.(
-          `⚡ Skipping duplicate preflight (HEAD ${headCommit!.slice(0, 7)} already verified in this session).`,
-        );
-      }
-
       const activeWorkers = new Map<string, string>();
       const parallelCap = runConfig.execution.maxParallelTasks;
       ctx.onProgress?.(
@@ -602,7 +586,6 @@ export function createWorktreeAndDeliveryTools(deps: WorktreeToolsDeps): ToolDef
         runId,
         preplannedGraph,
         fakeFallback: args.fakeFallback === true,
-        skipPreflight,
         abortSignal: ctx.abortSignal,
         onProgress: (msg) => {
           const assignMatch = /^\[([^\]]+)\]\s+Assigned to ([^:]+):/.exec(msg);
