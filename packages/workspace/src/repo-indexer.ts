@@ -719,21 +719,105 @@ export class RepositoryIndexer {
     return rows.map((r) => r.from_path);
   }
 
+  getReexports(relPath: string): string[] {
+    const rows = this.db.prepare(
+      "SELECT to_path FROM file_edges WHERE from_path = ? AND edge_kind = 'reexport' ORDER BY to_path ASC",
+    ).all(relPath) as Array<{ to_path: string }>;
+    return rows.map((row) => row.to_path);
+  }
+
+  getAffected(relPath: string, options: { maxDepth?: number; includeTests?: boolean; limit?: number } = {}): AffectedFileHit[] {
+    const maxDepth = Math.max(1, Math.min(3, options.maxDepth ?? 2));
+    const limit = Math.max(1, Math.min(50, options.limit ?? 20));
+    const includeTests = options.includeTests ?? true;
+    const visited = new Set<string>([relPath]);
+    let frontier: Array<{ path: string; via?: string }> = [{ path: relPath }];
+    const results: AffectedFileHit[] = [];
+    const query = this.db.prepare(
+      'SELECT e.from_path, e.edge_kind, f.is_test FROM file_edges e JOIN indexed_files f ON f.path = e.from_path WHERE e.to_path = ? ORDER BY e.from_path ASC',
+    );
+    for (let distance = 1; distance <= maxDepth && frontier.length; distance++) {
+      const next: typeof frontier = [];
+      for (const item of frontier) {
+        const rows = query.all(item.path) as Array<{ from_path: string; edge_kind: CodeGraphEdgeKind; is_test: number }>;
+        for (const row of rows) {
+          if (visited.has(row.from_path)) continue;
+          visited.add(row.from_path);
+          next.push({ path: row.from_path, via: item.path });
+          if (includeTests || row.is_test === 0) {
+            results.push({
+              path: row.from_path, distance,
+              ...(distance > 1 ? { via: item.path } : {}),
+              edgeKind: row.edge_kind,
+              isTest: row.is_test === 1,
+            });
+          }
+        }
+      }
+      frontier = next;
+    }
+    return results.sort((a, b) => a.distance - b.distance || Number(a.isTest) - Number(b.isTest) || a.path.localeCompare(b.path)).slice(0, limit);
+  }
+
+  inspectFile(relPath: string, options: { maxDepth?: number; limit?: number } = {}): FileGraphInspection | undefined {
+    const normalized = path.posix.normalize(relPath.replace(/\\/g, '/'));
+    if (normalized === '..' || normalized.startsWith('../') || normalized.startsWith('/')) return undefined;
+    const row = this.db.prepare('SELECT path, is_test, symbols_json FROM indexed_files WHERE path = ?').get(normalized) as
+      | { path: string; is_test: number; symbols_json: string } | undefined;
+    if (!row) return undefined;
+    return {
+      path: row.path,
+      isTest: row.is_test === 1,
+      scopeGlob: scopeGlobForPath(row.path),
+      symbols: JSON.parse(row.symbols_json) as string[],
+      imports: this.getImports(row.path),
+      reexports: this.getReexports(row.path),
+      importedBy: this.getImportedBy(row.path),
+      affected: this.getAffected(row.path, options),
+      relatedTests: this.findRelatedTests(row.path),
+    };
+  }
+
+  findDependencyPath(fromPath: string, toPath: string, maxDepth = 5):
+      { direction: 'forward' | 'reverse'; chain: Array<{ from: string; to: string; edgeKind: CodeGraphEdgeKind }> } | undefined {
+    const max = Math.max(1, Math.min(6, maxDepth));
+    const query = this.db.prepare(
+      'SELECT to_path, edge_kind FROM file_edges WHERE from_path = ? ORDER BY to_path ASC',
+    );
+    const walk = (start: string, target: string) => {
+      const visited = new Set([start]);
+      let frontier: Array<{ node: string; chain: Array<{ from: string; to: string; edgeKind: CodeGraphEdgeKind }> }> =
+        [{ node: start, chain: [] }];
+      for (let depth = 0; depth < max && frontier.length; depth++) {
+        const next: typeof frontier = [];
+        for (const item of frontier) {
+          const rows = query.all(item.node) as Array<{ to_path: string; edge_kind: CodeGraphEdgeKind }>;
+          for (const edge of rows) {
+            if (visited.has(edge.to_path)) continue;
+            const chain = [...item.chain, { from: item.node, to: edge.to_path, edgeKind: edge.edge_kind }];
+            if (edge.to_path === target) return chain;
+            visited.add(edge.to_path);
+            next.push({ node: edge.to_path, chain });
+          }
+        }
+        frontier = next;
+      }
+      return undefined;
+    };
+    const forward = walk(fromPath, toPath);
+    if (forward) return { direction: 'forward', chain: forward };
+    const reverse = walk(toPath, fromPath);
+    return reverse ? { direction: 'reverse', chain: reverse } : undefined;
+  }
+
   findRelatedTests(relPath: string): string[] {
     if (isTestFilePath(relPath)) return [];
     const related = new Set<string>();
 
-    // 1. Test files that directly import this file.
-    const importingTests = this.db
-      .prepare(
-        `SELECT e.from_path
-         FROM file_edges e
-         JOIN indexed_files f ON f.path = e.from_path
-         WHERE e.to_path = ? AND f.is_test = 1
-         ORDER BY e.from_path ASC`,
-      )
-      .all(relPath) as Array<{ from_path: string }>;
-    for (const row of importingTests) related.add(row.from_path);
+    // Include direct and two-hop test importers, including barrel exports.
+    for (const hit of this.getAffected(relPath, { maxDepth: 2, includeTests: true, limit: 50 })) {
+      if (hit.isTest) related.add(hit.path);
+    }
 
     // 2. Test files with matching basename stem (e.g. auth.ts -> auth.test.ts).
     const stem = fileStem(relPath);
@@ -748,7 +832,7 @@ export class RepositoryIndexer {
       }
     }
 
-    return Array.from(related).slice(0, 6);
+    return Array.from(related).slice(0, 8);
   }
 
   /** Ranks repository files matching `query` via SQLite FTS5 BM25. */
@@ -802,6 +886,8 @@ export class RepositoryIndexer {
         symbols: symbols.slice(0, 8),
         imports: this.getImports(row.path).slice(0, 8),
         importedBy: this.getImportedBy(row.path).slice(0, 8),
+        reexports: this.getReexports(row.path).slice(0, 8),
+        affectedCount: this.getAffected(row.path, { limit: 50 }).length,
         relatedTests: this.findRelatedTests(row.path),
       };
     });
