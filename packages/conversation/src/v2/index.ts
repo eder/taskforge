@@ -9,3 +9,7 @@ export * from './session-continuity.js';
 export * from './session-health.js';
 export * from './terminal-ui.js';
 export * from './agentic-shell.js';
+export * from './agent-session.js';
+export * from './session-store.js';
+export * from './tools-session.js';
+export * from './project-context.js';

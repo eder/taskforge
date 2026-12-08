@@ -10,6 +10,7 @@ import {
 import type { ToolDefinition } from './types.js';
 import { parseReadOnlyCommand } from './read-only-command.js';
 import { prepareReadOnlyGit } from './read-only-git.js';
+import { validateToolArguments } from './tool-validation.js';
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'coverage', '.taskforge', '.next', '.turbo']);
 
@@ -240,6 +241,22 @@ export function createLocalWorkspaceTools(gitService: GitService): ToolDefinitio
       'Create, overwrite, or make a targeted text replacement in a file inside the workspace (requires confirmation). Use mode="replace" with target+replacement for surgical edits.',
     risk: 'confirm',
     approvalCategory: 'file_write',
+    validateArgs(args) {
+      if (typeof args.path !== 'string' || !args.path.trim()) {
+        return 'Missing required parameter "path".';
+      }
+      if (args.mode === 'replace') {
+        if (typeof args.target !== 'string' || !args.target) {
+          return 'mode="replace" requires a non-empty "target" string.';
+        }
+        if (typeof args.replacement !== 'string') {
+          return 'mode="replace" requires an explicit "replacement" string (use "" to delete the target).';
+        }
+      } else if (typeof args.content !== 'string') {
+        return 'mode="overwrite" requires an explicit "content" string (use "" to create an empty file).';
+      }
+      return undefined;
+    },
     summarizeForApproval(args) {
       const p = String(args.path ?? '');
       const mode = args.mode === 'replace' ? 'Edit' : 'Write';
@@ -261,6 +278,9 @@ export function createLocalWorkspaceTools(gitService: GitService): ToolDefinitio
       required: ['path'],
     },
     async execute(args, ctx) {
+      const validationError = validateToolArguments(writeFileTool, args);
+      if (validationError) return { ok: false, output: validationError };
+      if (ctx.abortSignal?.aborted) return { ok: false, output: 'Aborted by user; file was not changed.' };
       const relPath = typeof args.path === 'string' ? args.path : '';
       if (!relPath) return { ok: false, output: 'Missing required parameter "path".' };
       const full = resolveSafeWorkspacePath(ctx.repoRoot, relPath);
@@ -275,7 +295,11 @@ export function createLocalWorkspaceTools(gitService: GitService): ToolDefinitio
         if (!existing.includes(target)) {
           return { ok: false, output: `Target text not found in ${relPath}.` };
         }
-        const updated = existing.replace(target, replacement);
+        const targetIndex = existing.indexOf(target);
+        if (existing.indexOf(target, targetIndex + 1) !== -1) {
+          return { ok: false, output: `Target text occurs more than once in ${relPath}; include enough context to identify one occurrence.` };
+        }
+        const updated = existing.slice(0, targetIndex) + replacement + existing.slice(targetIndex + target.length);
         fs.writeFileSync(full, updated, 'utf8');
         await ctx.onRepoStateChanged?.();
         return { ok: true, output: `Updated ${relPath} (replaced target snippet).` };

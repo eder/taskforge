@@ -8,8 +8,16 @@ All workspace packages are released in lockstep under a single version.
 ## [Unreleased]
 
 ### Added
-- **Direct Mode Parity & Smart Auto-Dispatch (Wave A):**
-  - Default `auto` dispatch routes quick questions, inspections, and single-agent requests directly to healthy agents while keeping full orchestrated planning one step away.
+- **V2 agent session foundation for the default `tf` CLI:**
+  - Explicit plan/code modes (`tf --plan`, `/plan`, `/code`, `/mode`) enforced at the tool boundary. Plan mode allows inspection and session plan updates while blocking workspace mutations, including when automatic approval is enabled.
+  - Durable named sessions with `/sessions`, `/new`, `/resume`, `/fork`, `tf --resume`, and structured plans maintained by `update_plan`. Forks copy conversation context and plans while sharing the working directory.
+  - Versioned bounded snapshots containing the current message/tool history, plan, usage, and run references; atomic revision-checked saves and process ownership claims prevent conflicting same-session execution. Interrupted calls are reconciled without replay, and approval grants are never restored.
+  - Exported headless `AgentSession`, shared by the default CLI, with structured events, approvals, cancellation, session switching, and compaction. The existing `TaskForgeClient` and MCP server retain their earlier interfaces.
+  - Bounded root project instructions and on-demand skill metadata/content through `list_project_skills` and `load_project_skill`, reusing the existing project skill formats without executing their contents on load.
+  - Incremental OpenAI coordinator text rendering; Gemini, Ollama, and CLI coordinator bridges continue to return complete responses.
+  - [Modern agent CLI guide](docs/modern-agent-cli.md) covering provider selection, modes, session recovery, practical limits, and an authenticated-CLI headless example.
+- **Legacy Direct Mode & Smart Auto-Dispatch (Wave A):**
+  - In `tf --legacy`, `auto` dispatch routes quick questions, inspections, and single-agent requests directly to healthy agents while keeping full orchestrated planning one step away. The Wave A–M slash workflows below belong to this retained interface or their standalone commands.
   - SQLite-persisted direct sessions (`DirectSessionRepository`), live streaming output (`stream-event-parser`), interactive `#file` autocomplete (`file-mention-completer`), and live prompt target badge (`auto ▸`, `@codex ▸`).
 - **Multi-Agent Direct Pipelines, Checkpoints & `/model` (Wave B):**
   - Inline `@a -> @b` implement→review handoffs, `@a <-> @b` two-round debates, `@a @b --edit` competitive isolated edits, and conversational direct Git/PR actions.
@@ -56,7 +64,14 @@ All workspace packages are released in lockstep under a single version.
   - Added first-class `router.provider: ollama` (plus `resolveRouterModel()`) so planning, parallel DAG decomposition, dependency management, and multi-agent task routing run 100% locally on Ollama with zero OpenAI API key required.
   - Added local Ollama solution arbitration in `@a @b --edit` (`judgeCompetitiveCandidates` comparing candidate diffs after deterministic checks pass, with reasoning and optional `mix` suggestions), `@all` consensus synthesis, and `/council` verdicts.
 
+### Changed
+- Document the default V2 agent CLI separately from the retained `tf --legacy` command catalog, Living Plans, Direct Mode checkpoints, and existing Web Cockpit/SDK/MCP surfaces.
+- Treat V2 session persistence as bounded current context, rather than a full append-only audit log. Session switches clear grants and automatic approval; resumption never queues previously proposed effects.
+
 ### Fixed
+- Keep an explicit CLI coordinator selection on Claude/Codex CLI providers without falling back to paid API requests. Check reported sign-in readiness, try eligible CLI providers deterministically, propagate cancellation into structured queries, and stop failover after abort.
+- Preserve malformed or non-object model tool arguments as recoverable errors instead of replacing them with empty arguments. Validate tool schemas before policy checks or execution, isolate observer failures, and execute only bounded parallel read batches with mutation barriers.
+- Checkpoint tool proposals before effects and completed results before subsequent actions, retaining partial results across interrupted turns without replaying them on resume.
 - Preserve staged, unstaged, and untracked user changes during read-only CLI agent execution. Read-only task contracts consistently govern provider flags and Git postprocessing; detected provider mutations fail without destructive cleanup.
 - Treat timeouts and cancellation as unsuccessful even when a provider exits with code zero, and avoid committing incomplete work.
 - Execute automatically approved v2 inspections through a validated argv grammar without a shell; reject mutating Git arguments, command composition, and Git-ref option injection.

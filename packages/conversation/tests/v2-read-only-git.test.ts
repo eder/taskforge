@@ -188,6 +188,10 @@ describe('read-only Git configuration', () => {
     ).toContain('+Subproject commit');
     expect(fs.existsSync(filter.marker)).toBe(false);
 
+    // Make the positive control inspect content deterministically. A clean child
+    // may reuse its index stat cache and never invoke the configured filter.
+    fs.writeFileSync(path.join(child, 'file.txt'), 'last\n');
+    fs.utimesSync(path.join(child, 'file.txt'), new Date('2000-01-01T00:00:00Z'), new Date('2000-01-01T00:00:00Z'));
     git(repo, 'status', '--porcelain');
     expect(fs.existsSync(filter.marker)).toBe(true);
   });
