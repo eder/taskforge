@@ -376,7 +376,7 @@ function resolveImportTarget(
         if (!specifier.startsWith(name + '/')) continue;
         const suffix = specifier.slice(name.length + 1);
         if (suffix.startsWith('.') || suffix.split('/').includes('..')) return undefined;
-        const dir = path.posix.dirname(path.posix.dirname(entry));
+        const dir = entry.includes('/src/') ? entry.slice(0, entry.indexOf('/src/')) : path.posix.dirname(entry);
         const choices = [
           path.posix.join(dir, 'src', suffix),
           path.posix.join(dir, suffix),
@@ -568,7 +568,21 @@ export class RepositoryIndexer {
     let updatedFiles = 0;
     let removedFiles = 0;
     let skippedFiles = 0;
-    const graphChanged = candidates.some((p) => !existing.has(p)) || existingRows.some((p) => !trackedSet.has(p.path)) || candidates.some((p) => p.endsWith('/package.json') && (!existing.has(p) || (() => { try { const stat = fs.lstatSync(resolveSafeWorkspacePath(this.repoRoot, p)); return existing.get(p)?.mtime_ms !== Math.floor(stat.mtimeMs) || existing.get(p)?.size_bytes !== stat.size; } catch { return true; } })()));
+    // Ignore unindexable new candidates (e.g. binary/symlink files), or the
+    // index would reprocess every unchanged source on each query.
+    const isIndexable = (rel: string): boolean => {
+      try {
+        const stat = fs.lstatSync(resolveSafeWorkspacePath(this.repoRoot, rel));
+        return stat.isFile() && !stat.isSymbolicLink() && stat.size <= MAX_FILE_BYTES;
+      } catch { return false; }
+    };
+    const graphChanged =
+      candidates.some((p) => !existing.has(p) && isIndexable(p)) ||
+      existingRows.some((p) => !trackedSet.has(p.path) || !isIndexable(p.path)) ||
+      candidates.some((p) => p.endsWith('/package.json') && isIndexable(p) && (() => {
+        const stat = fs.lstatSync(resolveSafeWorkspacePath(this.repoRoot, p));
+        return existing.get(p)?.mtime_ms !== Math.floor(stat.mtimeMs) || existing.get(p)?.size_bytes !== stat.size;
+      })());
 
     const deleteFileStmt = this.db.prepare('DELETE FROM indexed_files WHERE path = ?');
     const deleteFtsStmt = this.db.prepare('DELETE FROM file_fts WHERE file_path = ?');
