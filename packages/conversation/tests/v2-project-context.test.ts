@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   buildProjectContext,
+  detectLocalGraphifyHint,
   createProjectContextTools,
   loadProjectSkill,
 } from '../src/v2/project-context.js';
@@ -118,6 +119,23 @@ describe('V2 project instructions and skills', () => {
     expect(loadProjectSkill(repo, 'skill-00').output).toContain(`touch ${marker}`);
     expect(loadProjectSkill(repo, 'skill-39').ok).toBe(true);
     expect(fs.existsSync(marker)).toBe(false);
+  });
+
+  it('detects Graphify passively from skills and regular artifacts while rejecting symlinks', () => {
+    write('.agents/skills/graphify/SKILL.md', 'Graphify helper description');
+    const hint = detectLocalGraphifyHint(repo, new Set(['graphify']));
+    expect(hint).toContain('skill "graphify"');
+    expect(buildProjectContext(repo)).toContain('External code-graph note: local Graphify context detected');
+
+    const emptyRepo = fs.mkdtempSync(path.join(temp, 'graph-test-'));
+    fs.mkdirSync(path.join(emptyRepo, 'graphify-out'), { recursive: true });
+    fs.writeFileSync(path.join(emptyRepo, 'graphify-out/graph.json'), '{"nodes":[]}');
+    expect(detectLocalGraphifyHint(emptyRepo, new Set())).toContain('graphify-out/graph.json');
+    fs.unlinkSync(path.join(emptyRepo, 'graphify-out/graph.json'));
+    const outside = path.join(temp, 'outside-graph.json');
+    fs.writeFileSync(outside, 'SECRET');
+    fs.symlinkSync(outside, path.join(emptyRepo, 'graphify-out/graph.json'));
+    expect(detectLocalGraphifyHint(emptyRepo, new Set())).toBeUndefined();
   });
 
   it('rejects invalid arguments and expansion overflow without truncating an active skill', async () => {
