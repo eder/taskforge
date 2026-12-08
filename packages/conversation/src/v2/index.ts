@@ -13,3 +13,5 @@ export * from './agent-session.js';
 export * from './session-store.js';
 export * from './tools-session.js';
 export * from './project-context.js';
+export * from './tools-code-graph.js';
+export * from './tools-memory.js';

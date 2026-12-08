@@ -149,6 +149,22 @@ function catalogText(skills: ProjectSkill[]): string {
   return lines.join('\n');
 }
 
+/** Read-only signal: Graphify remains an optional external project tool. */
+export function detectLocalGraphifyHint(repoRoot: string, discoveredSkillNames: ReadonlySet<string>): string | undefined {
+  const hasSkill = discoveredSkillNames.has('graphify');
+  let hasArtifact = false;
+  try {
+    const file = resolveSafeWorkspacePath(repoRoot, 'graphify-out/graph.json');
+    if (fs.existsSync(file)) {
+      const stat = fs.lstatSync(file);
+      hasArtifact = stat.isFile() && !stat.isSymbolicLink();
+    }
+  } catch { /* external symlinks and invalid paths are ignored */ }
+  if (!hasSkill && !hasArtifact) return undefined;
+  const sources = [hasSkill ? 'skill "graphify"' : '', hasArtifact ? 'graphify-out/graph.json' : ''].filter(Boolean).join(' + ');
+  return 'External code-graph note: local Graphify context detected (' + sources + '). Prefer native code_graph_query for lightweight graph lookups; use load_project_skill("graphify") or read_file on Graphify reports only for deeper analysis.';
+}
+
 /** Root instructions (plus explicitly referenced documents) and skill metadata. */
 export function buildProjectContext(repoRoot: string): string {
   const warnings: string[] = [];
@@ -180,6 +196,8 @@ export function buildProjectContext(repoRoot: string): string {
         catalogText(discovered.skills),
     );
   }
+  const graphify = detectLocalGraphifyHint(repoRoot, new Set(discovered.skills.map((skill) => skill.name)));
+  if (graphify) sections.push(graphify);
   warnings.push(...discovered.warnings);
   if (warnings.length > 0)
     sections.push('Project context warnings:\n' + warnings.slice(0, 12).join('\n').slice(0, 2_000));

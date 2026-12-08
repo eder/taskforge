@@ -7,6 +7,7 @@ import {
   RepositoryIndexer,
   extractQueryTerms,
   extractSymbols,
+  extractModuleEdges,
   isTestFilePath,
 } from '../src/repo-indexer.js';
 import { RepositoryAnalyzer } from '../src/repository-analyzer.js';
@@ -204,6 +205,100 @@ export const ok = Boolean(verifyJwtToken);
     expect(enriched.indexContext).toBeDefined();
     expect(enriched.indexContext?.matches[0]?.path).toBe('src/billing/invoice.ts');
     expect(enriched.indexContext?.suggestedScopes).toContain('src/billing/**');
+  });
+
+  it('follows barrel reexports, two-hop tests and deterministic shortest paths', () => {
+    fs.mkdirSync(path.join(tmpDir, 'src/graph'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src/graph/leaf.ts'), 'export const leaf = 1;\n');
+    fs.writeFileSync(path.join(tmpDir, 'src/graph/index.ts'), "export * from './leaf.js';\n");
+    fs.writeFileSync(path.join(tmpDir, 'tests/auth/graph.test.ts'), "import { leaf } from '../../src/graph/index.js';\n");
+    const indexer = new RepositoryIndexer(tmpDir, { databasePath: ':memory:' });
+    try {
+      indexer.index();
+      expect(indexer.getReexports('src/graph/index.ts')).toEqual(['src/graph/leaf.ts']);
+      expect(indexer.getAffected('src/graph/leaf.ts').map((x) => [x.path, x.distance])).toEqual([
+        ['src/graph/index.ts', 1],
+        ['tests/auth/graph.test.ts', 2],
+      ]);
+      expect(indexer.findRelatedTests('src/graph/leaf.ts')).toContain('tests/auth/graph.test.ts');
+      expect(indexer.findDependencyPath('tests/auth/graph.test.ts', 'src/graph/leaf.ts')?.chain).toHaveLength(2);
+      expect(indexer.findDependencyPath('src/graph/leaf.ts', 'tests/auth/graph.test.ts')?.direction).toBe('reverse');
+      expect(indexer.inspectFile('src/graph/leaf.ts')?.scopeGlob).toBe('src/graph/**');
+    } finally { indexer.close(); }
+  });
+
+  it('resolves monorepo package imports, avoids phantom edges and refreshes newly resolvable edges', () => {
+    fs.mkdirSync(path.join(tmpDir, 'packages/a/src'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'packages/b/src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'packages/a/package.json'), '{"name":"@acme/a"}');
+    fs.writeFileSync(path.join(tmpDir, 'packages/a/src/index.ts'), 'export const known = true;\n');
+    fs.writeFileSync(path.join(tmpDir, 'packages/b/src/use.ts'), "import { known } from '@acme/a';\n");
+    const indexer = new RepositoryIndexer(tmpDir, { databasePath: ':memory:' });
+    try {
+      indexer.index();
+      expect(indexer.getImports('packages/b/src/use.ts')).toEqual(['packages/a/src/index.ts']);
+      const invalid = extractModuleEdges(
+        "/* import { fake } from './fake.js' */\n// export * from './bad.js'\nexport function use() { return 'import fake from bogus'; }\n",
+        '.ts',
+      );
+      expect(invalid).toEqual([]);
+      const templateSource = [
+        'const example = ' + String.fromCharCode(96),
+        "import { imaginary } from './phantom.js'",
+        String.fromCharCode(96) + ';',
+      ].join('\n');
+      expect(extractModuleEdges(templateSource, '.ts')).toEqual([]);
+      fs.writeFileSync(path.join(tmpDir, 'src/auth/barrel.ts'), "export { late } from './later.js';\n");
+      indexer.index();
+      expect(indexer.getReexports('src/auth/barrel.ts')).toEqual([]);
+      fs.writeFileSync(path.join(tmpDir, 'src/auth/later.ts'), 'export const late = true;\n');
+      indexer.index();
+      expect(indexer.getReexports('src/auth/barrel.ts')).toEqual(['src/auth/later.ts']);
+      fs.unlinkSync(path.join(tmpDir, 'src/auth/later.ts'));
+      indexer.index();
+      expect(indexer.getReexports('src/auth/barrel.ts')).toEqual([]);
+    } finally { indexer.close(); }
+  });
+
+  it('skips unsafe symlinks and discovers untracked files without executing Git fsmonitor', () => {
+    const external = path.join(tmpDir, '..', 'tf-external-' + path.basename(tmpDir) + '.ts');
+    fs.writeFileSync(external, 'export const secret = true;\n');
+    try {
+      fs.symlinkSync(external, path.join(tmpDir, 'src/linked.ts'));
+      fs.writeFileSync(path.join(tmpDir, 'src/added.ts'), 'export const indexedUntracked = 1;\n');
+      const indexer = new RepositoryIndexer(tmpDir, { databasePath: ':memory:' });
+      try {
+        indexer.index();
+        expect(indexer.inspectFile('src/linked.ts')).toBeUndefined();
+        expect(indexer.search('indexedUntracked').map((x) => x.path)).toContain('src/added.ts');
+      } finally { indexer.close(); }
+    } finally { fs.rmSync(external, { force: true }); }
+  });
+
+  it('handles import cycles without revisiting the starting file', () => {
+    fs.mkdirSync(path.join(tmpDir, 'src/cycle'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src/cycle/a.ts'), "import { b } from './b.js';\nexport const a = b;\n");
+    fs.writeFileSync(path.join(tmpDir, 'src/cycle/b.ts'), "import { a } from './a.js';\nexport const b = a;\n");
+    const indexer = new RepositoryIndexer(tmpDir, { databasePath: ':memory:' });
+    try {
+      indexer.index();
+      const hits = indexer.getAffected('src/cycle/a.ts', { maxDepth: 3 });
+      expect(hits.map((hit) => hit.path)).toEqual(['src/cycle/b.ts']);
+      expect(hits.some((hit) => hit.path === 'src/cycle/a.ts')).toBe(false);
+    } finally { indexer.close(); }
+  });
+
+  it('never runs a Git core.fsmonitor callback during file discovery', () => {
+    const callback = path.join(tmpDir, 'fsmonitor-callback.sh');
+    const markerPath = path.join(tmpDir, '.taskforge', 'fsmonitor-was-called');
+    fs.writeFileSync(callback, '#!/bin/sh\nmkdir -p .taskforge\ntouch .taskforge/fsmonitor-was-called\n');
+    fs.chmodSync(callback, 0o755);
+    execFileSync('git', ['config', 'core.fsmonitor', callback], { cwd: tmpDir });
+    const indexer = new RepositoryIndexer(tmpDir, { databasePath: ':memory:' });
+    try {
+      indexer.index();
+      expect(fs.existsSync(markerPath)).toBe(false);
+    } finally { indexer.close(); }
   });
 
   it('recognizes test file patterns and extracts Rust/Go symbols', () => {

@@ -118,6 +118,14 @@ Ask the coordinator to “list the project skills” or “load the review skill
 
 Project skills are exposed through these two read-only context tools rather than as V2 slash commands. Skills provide project context; they do not replace deterministic mode, tool argument, or permission checks.
 
+## Native Code Graph and Work Memory
+
+TaskForge V2 exposes `code_graph_query` to inspect a deterministic local dependency graph without repeatedly reading entire source files. It supports `search` (rank files, symbols and tests), `file` (inspect a file's imports and reverse dependencies), `affected` (compute the transitive reverse blast radius before changing shared exports), and `path` (find a shortest dependency chain). The graph is built incrementally from workspace files using the native Node.js SQLite index. The compact response includes related tests and suggested non-overlapping scopes to use with `dispatch_worktree_tasks`. The tool is read-only from the agent's permission perspective, but refreshes its local derived index, so it is serialized (`parallelSafe: false`).
+
+Durable Work Memory lives in `.taskforge/memory.md`. The `read_project_memory` tool searches stored lessons, pitfalls, conventions and decisions. A verified new finding may be saved by `record_project_memory`, which is a confirm-gated `file_write` action and **cannot execute in plan mode**, even with `--yes`. The explicit terminal command `/memory` lists entries; `/memory add [lesson|pitfall|decision|convention|preference] <text>`, `/memory remove <id>` and `/memory clear` manage entries only in code mode. Entries are sanitized, limited to 280 characters, capped at 50 records and 16 KiB on disk, persisted with atomic rename and a cross-process writer lock. Only 1,600 characters of prioritized memory can be injected into dynamic prompt context. Memory remains **untrusted project data**, not a source of tool permissions or higher-priority instructions.
+
+Existing local Graphify setups coexist without an installation requirement: TaskForge passively recognizes a `graphify` project skill or regular `graphify-out/graph.json` file and adds a short hint to project context. It never invokes Python, `uv`, `pipx` or Graphify automatically. CLI workers retain their existing MCP configuration without new TaskForge dependencies.
+
 ## Streaming, cancellation, and tool execution
 
 OpenAI coordinator text is rendered incrementally, with completed Markdown lines and a partial-line preview. Other coordinator clients currently return complete responses. Tool arguments are not executed from partial streamed JSON: the complete response must be parsed and validated first.
@@ -140,6 +148,8 @@ import {
   buildProjectContext,
   createLocalWorkspaceTools,
   createProjectContextTools,
+  createCodeGraphTools,
+  createProjectMemoryTools,
 } from '@taskforge/conversation';
 
 const repoRoot = process.cwd();
@@ -156,6 +166,8 @@ const session = new AgentSession({
   tools: [
     ...createLocalWorkspaceTools(new GitService(repoRoot)),
     ...createProjectContextTools(),
+    ...createCodeGraphTools(),
+    ...createProjectMemoryTools(),
   ],
   buildSystemPrompt: () =>
     'Inspect the project, use tools for evidence, and maintain a concise plan.',
