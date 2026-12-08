@@ -499,7 +499,7 @@ export class RepositoryIndexer {
   private readonly repoRoot: string;
 
   constructor(repoRoot: string, options: RepositoryIndexerOptions = {}) {
-    this.repoRoot = path.resolve(repoRoot);
+    this.repoRoot = fs.existsSync(repoRoot) ? fs.realpathSync(path.resolve(repoRoot)) : path.resolve(repoRoot);
     const dbPath =
       options.databasePath ??
       (fs.existsSync(path.join(this.repoRoot, '.git'))
@@ -514,7 +514,12 @@ export class RepositoryIndexer {
   }
 
   private initSchema(): void {
-    this.db.exec(`
+    const row = this.db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined;
+    if ((row?.user_version ?? 0) < INDEX_SCHEMA_VERSION) {
+      this.db.exec('DROP TABLE IF EXISTS indexed_files; DROP TABLE IF EXISTS file_edges; DROP TABLE IF EXISTS file_fts;');
+      this.db.exec('PRAGMA user_version = 2;');
+    }
+    this.db.exec(
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
 
@@ -531,10 +536,12 @@ export class RepositoryIndexer {
         from_path TEXT NOT NULL,
         to_path TEXT NOT NULL,
         specifier TEXT NOT NULL,
+        edge_kind TEXT NOT NULL DEFAULT 'import',
         PRIMARY KEY (from_path, to_path)
       );
 
       CREATE INDEX IF NOT EXISTS idx_file_edges_to ON file_edges(to_path);
+      CREATE INDEX IF NOT EXISTS idx_file_edges_from ON file_edges(from_path);
 
       CREATE VIRTUAL TABLE IF NOT EXISTS file_fts USING fts5(
         file_path UNINDEXED,
@@ -551,6 +558,7 @@ export class RepositoryIndexer {
     const started = Date.now();
     const candidates = listCandidateFiles(this.repoRoot);
     const trackedSet = new Set(candidates);
+    const workspacePackages = discoverWorkspacePackages(this.repoRoot, trackedSet);
 
     const existingRows = this.db
       .prepare('SELECT path, mtime_ms, size_bytes FROM indexed_files')
@@ -560,6 +568,7 @@ export class RepositoryIndexer {
     let updatedFiles = 0;
     let removedFiles = 0;
     let skippedFiles = 0;
+    const graphChanged = candidates.some((p) => !existing.has(p)) || existingRows.some((p) => !trackedSet.has(p.path)) || candidates.some((p) => p.endsWith('/package.json') && (!existing.has(p) || (() => { try { const stat = fs.lstatSync(resolveSafeWorkspacePath(this.repoRoot, p)); return existing.get(p)?.mtime_ms !== Math.floor(stat.mtimeMs) || existing.get(p)?.size_bytes !== stat.size; } catch { return true; } })()));
 
     const deleteFileStmt = this.db.prepare('DELETE FROM indexed_files WHERE path = ?');
     const deleteFtsStmt = this.db.prepare('DELETE FROM file_fts WHERE file_path = ?');
@@ -578,10 +587,10 @@ export class RepositoryIndexer {
       'INSERT INTO file_fts (file_path, path_tokens, symbols, content) VALUES (?, ?, ?, ?)',
     );
     const insertEdgeStmt = this.db.prepare(
-      'INSERT OR IGNORE INTO file_edges (from_path, to_path, specifier) VALUES (?, ?, ?)',
+      'INSERT OR REPLACE INTO file_edges (from_path, to_path, specifier, edge_kind) VALUES (?, ?, ?, ?)',
     );
 
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const oldPath of existing.keys()) {
         if (!trackedSet.has(oldPath)) {
@@ -593,22 +602,24 @@ export class RepositoryIndexer {
       }
 
       for (const relPath of candidates) {
-        const fullPath = path.join(this.repoRoot, relPath);
+        let fullPath: string;
         let stat: fs.Stats;
         try {
-          stat = fs.statSync(fullPath);
+          fullPath = resolveSafeWorkspacePath(this.repoRoot, relPath);
+          stat = fs.lstatSync(fullPath);
+          if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_FILE_BYTES) throw new Error('Not a safe regular file');
         } catch {
-          skippedFiles += 1;
-          continue;
-        }
-        if (!stat.isFile() || stat.size > MAX_FILE_BYTES) {
-          skippedFiles += 1;
+          if (existing.has(relPath)) {
+            deleteFileStmt.run(relPath); deleteFtsStmt.run(relPath); deleteEdgesStmt.run(relPath);
+            removedFiles++;
+          }
+          skippedFiles++;
           continue;
         }
 
         const mtimeMs = Math.floor(stat.mtimeMs);
         const prev = existing.get(relPath);
-        if (prev && prev.mtime_ms === mtimeMs && prev.size_bytes === stat.size) {
+        if (!graphChanged && prev && prev.mtime_ms === mtimeMs && prev.size_bytes === stat.size) {
           continue;
         }
 
@@ -629,7 +640,7 @@ export class RepositoryIndexer {
         const ext = path.posix.extname(relPath).toLowerCase();
         const isTest = isTestFilePath(relPath) ? 1 : 0;
         const symbols = extractSymbols(content, ext);
-        const rawImports = extractRawImports(content, ext);
+        const rawImports = extractModuleEdges(content, ext);
 
         upsertFileStmt.run(
           relPath,
@@ -649,10 +660,10 @@ export class RepositoryIndexer {
         );
 
         deleteEdgesStmt.run(relPath);
-        for (const spec of rawImports) {
-          const target = resolveImportTarget(relPath, spec, ext, trackedSet);
+        for (const edge of rawImports) {
+          const target = resolveImportTarget(relPath, edge.specifier, ext, trackedSet, workspacePackages);
           if (target && target !== relPath) {
-            insertEdgeStmt.run(relPath, target, spec);
+            insertEdgeStmt.run(relPath, target, edge.specifier, edge.kind);
           }
         }
 
