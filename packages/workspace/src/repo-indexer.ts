@@ -326,54 +326,98 @@ export function extractRawImports(content: string, ext: string): string[] {
   return extractModuleEdges(content, ext).map((edge) => edge.specifier);
 }
 
+function discoverWorkspacePackages(repoRoot: string, trackedSet: Set<string>): Map<string, string> {
+  const packages = new Map<string, string>();
+  const manifests = [...trackedSet].filter((p) =>
+    /^(?:packages\/[^/]+(?:\/[^/]+)?|apps\/[^/]+)\/package\.json$/.test(p),
+  ).sort();
+  for (const relPath of manifests) {
+    let full: string;
+    try { full = resolveSafeWorkspacePath(repoRoot, relPath); } catch { continue; }
+    try {
+      const stat = fs.lstatSync(full);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 32 * 1024) continue;
+      const pkg = JSON.parse(fs.readFileSync(full, 'utf8')) as {
+        name?: string; main?: string;
+        exports?: { '.': string | { import?: string; default?: string } };
+      };
+      if (!pkg.name || packages.has(pkg.name)) continue;
+      const dir = path.posix.dirname(relPath);
+      const entries = ['src/index.ts', 'src/index.tsx', 'index.ts'];
+      const exp = pkg.exports?.['.'];
+      const declared = typeof exp === 'string' ? exp : exp?.import ?? exp?.default ?? pkg.main;
+      if (declared) {
+        const original = path.posix.join(dir, declared);
+        const asSource = original.replace(/\/dist\//, '/src/').replace(/\.(?:m|c)?js$/, '.ts');
+        entries.push(path.posix.relative(dir, asSource), path.posix.relative(dir, original));
+      }
+      for (const entry of entries) {
+        const candidate = path.posix.normalize(path.posix.join(dir, entry));
+        if (trackedSet.has(candidate)) { packages.set(pkg.name, candidate); break; }
+      }
+    } catch { /* invalid or inaccessible manifest */ }
+  }
+  return packages;
+}
+
 function resolveImportTarget(
   fromRelPath: string,
   specifier: string,
   ext: string,
   trackedSet: Set<string>,
+  workspacePackages: Map<string, string> = new Map(),
 ): string | undefined {
   const fromDir = path.posix.dirname(fromRelPath);
-
   if (['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'].includes(ext)) {
-    if (!specifier.startsWith('.')) return undefined;
+    if (!specifier.startsWith('.')) {
+      const direct = workspacePackages.get(specifier);
+      if (direct) return direct;
+      for (const [name, entry] of workspacePackages) {
+        if (!specifier.startsWith(name + '/')) continue;
+        const suffix = specifier.slice(name.length + 1);
+        if (suffix.startsWith('.') || suffix.split('/').includes('..')) return undefined;
+        const dir = path.posix.dirname(path.posix.dirname(entry));
+        const choices = [
+          path.posix.join(dir, 'src', suffix),
+          path.posix.join(dir, suffix),
+        ];
+        for (const c of choices) {
+          for (const p of [c, c + '.ts', c + '.tsx', c + '.js', path.posix.join(c, 'index.ts')]) {
+            if (trackedSet.has(p)) return p;
+          }
+        }
+      }
+      return undefined;
+    }
     const joined = path.posix.normalize(path.posix.join(fromDir, specifier));
+    if (joined.startsWith('../') || joined === '..' || joined.startsWith('/')) return undefined;
     const candidates: string[] = [joined];
     const withoutJs = joined.replace(/\.(?:m|c)?jsx?$/, '');
     const exts = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
     for (const candidateExt of exts) {
-      candidates.push(`${withoutJs}${candidateExt}`);
-      candidates.push(`${joined}${candidateExt}`);
+      candidates.push(withoutJs + candidateExt, joined + candidateExt);
     }
-    for (const candidateExt of exts) {
-      candidates.push(path.posix.join(joined, `index${candidateExt}`));
-    }
-    for (const candidate of candidates) {
-      if (trackedSet.has(candidate)) return candidate;
-    }
-    return undefined;
+    for (const candidateExt of exts) candidates.push(path.posix.join(joined, 'index' + candidateExt));
+    return candidates.find((candidate) => trackedSet.has(candidate));
   }
-
   if (ext === '.py') {
     const leadingDots = specifier.match(/^(\.+)(.*)$/);
     if (leadingDots) {
       const levels = leadingDots[1].length - 1;
       const rest = leadingDots[2].replace(/\./g, '/');
       let baseDir = fromDir;
-      for (let i = 0; i < levels; i++) {
-        baseDir = path.posix.dirname(baseDir);
-      }
+      for (let i = 0; i < levels; i++) baseDir = path.posix.dirname(baseDir);
       const joined = rest ? path.posix.normalize(path.posix.join(baseDir, rest)) : baseDir;
-      for (const candidate of [`${joined}.py`, path.posix.join(joined, '__init__.py')]) {
+      for (const candidate of [joined + '.py', path.posix.join(joined, '__init__.py')]) {
         if (trackedSet.has(candidate)) return candidate;
       }
       return undefined;
     }
     const asPath = specifier.replace(/\./g, '/');
-    for (const candidate of [`${asPath}.py`, path.posix.join(asPath, '__init__.py')]) {
+    for (const candidate of [asPath + '.py', path.posix.join(asPath, '__init__.py')]) {
       if (trackedSet.has(candidate)) return candidate;
     }
   }
-
   return undefined;
 }
 
@@ -413,38 +457,34 @@ function shouldIndexFile(relPath: string): boolean {
 
 function listCandidateFiles(repoRoot: string): string[] {
   try {
-    const output = execFileSync('git', ['-c', 'core.quotepath=off', 'ls-files'], {
+    const output = execFileSync('git', [
+      '--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off',
+      'ls-files', '-z', '--cached', '--others', '--exclude-standard',
+    ], {
       cwd: repoRoot,
       encoding: 'utf8',
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
       stdio: ['ignore', 'pipe', 'ignore'],
       maxBuffer: 16 * 1024 * 1024,
     });
-    return output
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0 && shouldIndexFile(line));
+    return [...new Set(output.split('\0').map((p) => p.replace(/\\/g, '/'))
+      .filter((p) => p.length > 0 && shouldIndexFile(p)))].sort();
   } catch {
     const files: string[] = [];
     const walk = (dir: string, prefix: string) => {
+      if (files.length >= 25_000) return;
       let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
       for (const entry of entries) {
-        if (IGNORED_DIRS.has(entry.name)) continue;
-        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          walk(full, rel);
-        } else if (entry.isFile() && shouldIndexFile(rel)) {
-          files.push(rel);
-        }
+        if (files.length >= 25_000) break;
+        if (IGNORED_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
+        const rel = prefix ? prefix + '/' + entry.name : entry.name;
+        if (entry.isDirectory()) walk(path.join(dir, entry.name), rel);
+        else if (entry.isFile() && shouldIndexFile(rel)) files.push(rel);
       }
     };
     walk(repoRoot, '');
-    return files;
+    return files.sort();
   }
 }
 
