@@ -411,6 +411,28 @@ export interface CheckBaseline {
   environmental?: boolean;
 }
 
+export type CodeGraphEdgeKind = 'import' | 'reexport';
+
+export interface AffectedFileHit {
+  path: string;
+  distance: number;
+  via?: string;
+  edgeKind: CodeGraphEdgeKind;
+  isTest: boolean;
+}
+
+export interface FileGraphInspection {
+  path: string;
+  isTest: boolean;
+  scopeGlob: string;
+  symbols: string[];
+  imports: string[];
+  reexports: string[];
+  importedBy: string[];
+  affected: AffectedFileHit[];
+  relatedTests: string[];
+}
+
 export interface RepositoryIndexHit {
   path: string;
   score: number;
@@ -418,6 +440,8 @@ export interface RepositoryIndexHit {
   symbols: string[];
   imports: string[];
   importedBy: string[];
+  reexports?: string[];
+  affectedCount?: number;
   relatedTests: string[];
 }
 
