@@ -2,7 +2,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import type { RepositoryIndexContext, RepositoryIndexHit } from '@taskforge/shared';
+import { resolveSafeWorkspacePath } from '@taskforge/shared';
+import type { RepositoryIndexContext, RepositoryIndexHit, AffectedFileHit, FileGraphInspection, CodeGraphEdgeKind } from '@taskforge/shared';
 
 interface SqliteStatement {
   all(...params: unknown[]): Record<string, unknown>[];
@@ -25,6 +26,7 @@ const MAX_FILE_BYTES = 256 * 1024;
 const MAX_CONTENT_CHARS = 32_000;
 const MAX_SYMBOLS_PER_FILE = 40;
 const DEFAULT_INDEX_FILENAME = '.taskforge/repo-index.db';
+const INDEX_SCHEMA_VERSION = 2;
 
 const IGNORED_DIRS = new Set([
   '.git',
@@ -257,38 +259,71 @@ export function extractSymbols(content: string, ext: string): string[] {
   return symbols;
 }
 
-export function extractRawImports(content: string, ext: string): string[] {
-  const imports: string[] = [];
-  const seen = new Set<string>();
-  const add = (spec?: string) => {
-    const trimmed = spec?.trim();
-    if (!trimmed || seen.has(trimmed)) return;
-    seen.add(trimmed);
-    imports.push(trimmed);
-  };
+/** Remove comments without losing quoted module specifiers. */
+export function stripCodeComments(content: string, ext: string): string {
+  const python = ext === '.py';
+  let out = '';
+  let state: 'code' | 'single' | 'double' | 'template' | 'line' | 'block' = 'code';
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i], next = content[i + 1];
+    if (state === 'line') {
+      if (ch === '\n') { out += ch; state = 'code'; } else out += ' ';
+      continue;
+    }
+    if (state === 'block') {
+      if (ch === '*' && next === '/') { out += '  '; i++; state = 'code'; }
+      else out += ch === '\n' ? ch : ' ';
+      continue;
+    }
+    if (state !== 'code') {
+      out += ch;
+      if (ch === '\\' && i + 1 < content.length) { out += content[++i]; continue; }
+      if ((state === 'single' && ch === "'") ||
+          (state === 'double' && ch === '"') ||
+          (state === 'template' && ch === String.fromCharCode(96))) state = 'code';
+      continue;
+    }
+    if (ch === "'" || ch === '"' || (!python && ch === String.fromCharCode(96))) {
+      state = ch === "'" ? 'single' : ch === '"' ? 'double' : 'template';
+      out += ch;
+    } else if (python && ch === '#') { out += ' '; state = 'line'; }
+    else if (!python && ch === '/' && next === '/') { out += '  '; i++; state = 'line'; }
+    else if (!python && ch === '/' && next === '*') { out += '  '; i++; state = 'block'; }
+    else out += ch;
+  }
+  return out;
+}
 
+export function extractModuleEdges(content: string, ext: string): Array<{ specifier: string; kind: CodeGraphEdgeKind }> {
+  const clean = stripCodeComments(content, ext);
+  const result = new Map<string, CodeGraphEdgeKind>();
+  const add = (specifier: string | undefined, kind: CodeGraphEdgeKind) => {
+    if (!specifier?.trim()) return;
+    if (kind === 'reexport' || !result.has(specifier)) result.set(specifier, kind);
+  };
   if (['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'].includes(ext)) {
-    const jsImportRe =
-      /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)|import\(\s*['"]([^'"]+)['"]\s*\)/g;
-    let m: RegExpExecArray | null;
-    while ((m = jsImportRe.exec(content)) !== null) {
-      add(m[1] ?? m[2] ?? m[3]);
+    const reexport = /^\s*export\s+(?:\*\s*(?:as\s+[\w$]+\s*)?|(?:type\s+)?\{[^}\n]*\}\s*)from\s*['"]([^'"\n]+)['"]/gm;
+    const staticImport = /^\s*import\s+(?:type\s+)?(?:(?:[\w$*{},\s]+?)\s+from\s*)?['"]([^'"\n]+)['"]/gm;
+    const dynamicImport = /\b(?:require|import)\(\s*['"]([^'"\n]+)['"]\s*\)/g;
+    for (const [regex, kind] of [[reexport, 'reexport'], [staticImport, 'import'], [dynamicImport, 'import']] as const) {
+      let match: RegExpExecArray | null;
+      while ((match = regex.exec(clean)) !== null) add(match[1], kind);
     }
   } else if (ext === '.py') {
-    const pyFromRe = /^\s*from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z0-9_.]+)\s+import\b/gm;
-    let m: RegExpExecArray | null;
-    while ((m = pyFromRe.exec(content)) !== null) {
-      add(m[1]);
-    }
-    const pyImpRe = /^\s*import\s+([A-Za-z0-9_.,\s]+)/gm;
-    while ((m = pyImpRe.exec(content)) !== null) {
-      for (const part of m[1].split(',')) {
-        const mod = part.trim().split(/\s+as\s+/)[0]?.trim();
-        add(mod);
-      }
+    const from = /^\s*from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z0-9_.]+)\s+import\b/gm;
+    const simple = /^\s*import\s+([A-Za-z0-9_.,\s]+)/gm;
+    let match: RegExpExecArray | null;
+    while ((match = from.exec(clean)) !== null) add(match[1], 'import');
+    while ((match = simple.exec(clean)) !== null) {
+      for (const item of match[1].split(',')) add(item.trim().split(/\s+as\s+/)[0], 'import');
     }
   }
-  return imports;
+  return [...result].map(([specifier, kind]) => ({ specifier, kind }));
+}
+
+/** Legacy symbol/import call sites keep their existing return shape. */
+export function extractRawImports(content: string, ext: string): string[] {
+  return extractModuleEdges(content, ext).map((edge) => edge.specifier);
 }
 
 function resolveImportTarget(
