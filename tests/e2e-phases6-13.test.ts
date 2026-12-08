@@ -29,7 +29,7 @@ import {
   SynthesisCoordinator,
   EscalationHandler,
 } from '@taskforge/collaboration';
-import { InteractiveShell } from '@taskforge/conversation';
+import { AgenticShell } from '@taskforge/conversation';
 import { getDefaultConfig, TaskForgeConfig, TaskPreflightResult } from '@taskforge/shared';
 
 describe('TaskForge Phases 6-13 End-to-End Orchestration', () => {
@@ -122,34 +122,29 @@ describe('TaskForge Phases 6-13 End-to-End Orchestration', () => {
     }
   });
 
-  it('Phase 6 & 7: Interactive shell REPL and Operator Agent intent handling', async () => {
-    const shell = new InteractiveShell({
+  it('Phase 6 & 7: v2 AgenticShell REPL banner and deterministic control commands', async () => {
+    const shell = new AgenticShell({
       repoRoot: repoDir,
       config: testConfig,
     });
 
-    const banner = await shell.renderBanner();
-    expect(banner).toContain('TaskForge');
-    expect(banner).toContain('main');
-    expect(banner).toContain('clean');
+    try {
+      const banner = await shell.renderBanner();
+      expect(banner).toContain('TaskForge');
+      expect(banner).toContain('main');
+      expect(banner).toContain('clean');
 
-    // Natural language inspection & commands
-    const agentsResp = await shell.handleInput('who is available?');
-    expect(agentsResp).toContain('Available agents:');
+      const agentsResp = await shell.handleInput('/agents');
+      expect(agentsResp).toContain('Coordinator & Workers');
 
-    const pauseResp = await shell.handleInput('pause execution');
-    expect(pauseResp).toContain('Execution paused safely');
+      const healthResp = await shell.handleInput('/health');
+      expect(healthResp).toContain('TaskForge System Health');
 
-    const resumeResp = await shell.handleInput('resume execution');
-    expect(resumeResp).toContain('Execution resumed');
-
-    const constraintResp = await shell.handleInput('do not change database.sqlite');
-    expect(constraintResp).toContain('Constraint added successfully');
-
-    // Submitting goal via natural language invokes Planner, Negotiator, Router, and AgentSelector
-    const planResp = await shell.handleInput('investigate and resolve critical memory leak');
-    expect(planResp).toContain('Recommended strategy:');
-    expect(planResp).toContain('structured tasks:');
+      const helpResp = await shell.handleInput('/help');
+      expect(helpResp).toContain('TaskForge v2 Commands');
+    } finally {
+      shell.close();
+    }
   });
 
   it('Phase 8 & 9: Planner with Preflight Negotiation and Challenge Resolution', async () => {

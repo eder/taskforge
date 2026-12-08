@@ -77,7 +77,6 @@ import {
 } from '@taskforge/scheduler';
 import {
   AgenticShell,
-  InteractiveShell,
   TuiDashboard,
   runDashStream,
   theme,
@@ -85,8 +84,6 @@ import {
   summarizeGoal,
   LocalWebCockpitServer,
   TaskForgeMcpServer,
-  LocalDaemonController,
-  ScheduleStore,
   TaskForgeClient,
 } from '@taskforge/conversation';
 import { TelemetryCollector, PerformanceEngine, computeInsights, formatInsights } from '@taskforge/telemetry';
@@ -264,13 +261,7 @@ export function createCli(): Command {
     .option('--new', 'Start a fresh session: earlier runs are not offered as context to new requests', false)
     .option('-y, --yes', 'Auto-approve mutating tool calls (shell, edits, worktrees, delivery) without prompting', false)
     .option('--auto-approve', 'Alias for --yes: skip interactive approval prompts', false)
-    .option('--legacy', 'Launch the legacy v1 InteractiveShell instead of the default v2 AgenticShell', false)
-    .action(async (options: { new?: boolean; yes?: boolean; autoApprove?: boolean; legacy?: boolean }) => {
-      if (options.legacy) {
-        const legacyShell = new InteractiveShell({ freshSession: options.new ?? false });
-        await legacyShell.start();
-        process.exit(0);
-      }
+    .action(async (options: { new?: boolean; yes?: boolean; autoApprove?: boolean }) => {
       const shell = new AgenticShell({
         freshSession: options.new ?? false,
         autoApprove: Boolean(options.yes || options.autoApprove),
@@ -591,11 +582,15 @@ export function createCli(): Command {
   // tf health
   program
     .command('health')
-    .description('Inspect system health for Router, agents, and local database')
+    .description('Inspect system health for Coordinator, agents, Git workspace, and local database')
     .action(async () => {
-      const shell = new InteractiveShell();
-      const output = await shell.handleInput('/health');
-      console.log(`\n${output}\n`);
+      const shell = new AgenticShell();
+      try {
+        const output = await shell.handleInput('/health');
+        console.log(`\n${output}\n`);
+      } finally {
+        shell.close();
+      }
     });
 
   // tf cleanup
@@ -1702,94 +1697,6 @@ export function createCli(): Command {
       });
       await mcp.serveStdio();
       client.close();
-    });
-
-  // Wave L: Persistent Local Daemon & Recurring Automations (`tf daemon`, `tf schedule`)
-  const daemonCmd = program.command('daemon').description('Manage the local persistent TaskForge daemon');
-  daemonCmd
-    .command('status')
-    .description('Check whether the local TaskForge daemon is running')
-    .action(() => {
-      const ctrl = new LocalDaemonController(process.cwd());
-      const st = ctrl.getStatus();
-      if (!st.running || !st.state) {
-        console.log('TaskForge daemon is not running.');
-        return;
-      }
-      console.log(`TaskForge daemon running (PID ${st.state.pid}, started ${st.state.startedAt}${st.state.uiUrl ? `, UI ${st.state.uiUrl}` : ''}).`);
-    });
-  daemonCmd
-    .command('stop')
-    .description('Stop the local TaskForge daemon')
-    .action(() => {
-      const ctrl = new LocalDaemonController(process.cwd());
-      console.log(ctrl.stopDaemon() ? 'Stopped TaskForge daemon.' : 'TaskForge daemon is not running.');
-    });
-  daemonCmd
-    .command('start')
-    .description('Start the local TaskForge daemon (polls scheduled automations and optionally serves Local Cockpit UI)')
-    .option('--ui-port <port>', 'Also serve Local Cockpit UI on 127.0.0.1:<port>')
-    .action(async (opts: { uiPort?: string }) => {
-      const repoRoot = process.cwd();
-      const ctrl = new LocalDaemonController(repoRoot);
-      const client = new TaskForgeClient({ repoRoot });
-      let uiServer: LocalWebCockpitServer | undefined;
-      if (opts.uiPort) {
-        uiServer = await client.startLocalUi(parseInt(opts.uiPort, 10) || 4310);
-      }
-      const state = ctrl.markStarted(uiServer?.url);
-      console.log(`TaskForge daemon started (PID ${state.pid}${state.uiUrl ? ` · UI ${state.uiUrl}` : ''}). Press Ctrl-C to stop.`);
-      ctrl.startPolling((cmd) => client.run(cmd));
-
-      await new Promise<void>((resolve) => {
-        const shutdown = () => {
-          ctrl.stopDaemon();
-          void (uiServer ? uiServer.stop() : Promise.resolve()).finally(() => {
-            client.close();
-            resolve();
-          });
-        };
-        process.once('SIGINT', shutdown);
-        process.once('SIGTERM', shutdown);
-      });
-    });
-
-  const scheduleCmd = program.command('schedule').description('Manage recurring TaskForge automations');
-  scheduleCmd
-    .command('list')
-    .description('List configured recurring automations')
-    .action(() => {
-      console.log(new ScheduleStore(process.cwd()).formatList());
-    });
-  scheduleCmd
-    .command('add <interval> <command...>')
-    .description('Schedule a recurring command (e.g. tf schedule add 6h "@codex audit security")')
-    .action((interval: string, commandParts: string[]) => {
-      const job = new ScheduleStore(process.cwd()).add(interval, commandParts.join(' '));
-      console.log(`Scheduled ${job.id} (${job.schedule}): ${job.command}`);
-    });
-  scheduleCmd
-    .command('remove <id>')
-    .description('Remove a scheduled automation')
-    .action((id: string) => {
-      console.log(new ScheduleStore(process.cwd()).remove(id) ? `Removed ${id}.` : `Schedule ${id} not found.`);
-    });
-  scheduleCmd
-    .command('run-now')
-    .description('Execute all currently due scheduled automations once')
-    .action(async () => {
-      const repoRoot = process.cwd();
-      const ctrl = new LocalDaemonController(repoRoot);
-      const client = new TaskForgeClient({ repoRoot });
-      const results = await ctrl.runDueSchedules((cmd) => client.run(cmd));
-      client.close();
-      if (results.length === 0) {
-        console.log('No scheduled automations are currently due.');
-        return;
-      }
-      for (const r of results) {
-        console.log(`[${r.status.toUpperCase()}] ${r.id}: ${r.output.slice(0, 160)}`);
-      }
     });
 
   return program;

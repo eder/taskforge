@@ -43,6 +43,7 @@ import { DeliveryService, GitHubWorkflowService } from '@taskforge/integration';
 import { RunOrchestrator } from '@taskforge/scheduler';
 import { colors, theme } from '../theme.js';
 import type { SlashCommandItem } from '../slash-menu.js';
+import { TuiDashboard } from '../tui-dashboard.js';
 import { loadProjectMemory } from '../project-memory.js';
 import { CoordinatorAgent } from './coordinator-agent.js';
 import { AutoCoordinatorClient, type FetchLike } from './model-client.js';
@@ -146,9 +147,11 @@ export interface AgenticShellOptions {
 
 const SLASH_HELP_LINES: Array<[string, string]> = [
   ['/help', 'Show shortcuts and usage tips'],
-  ['/agents', 'Inspect available coding agents & active Coordinator brain'],
-  ['/model', 'Show or switch Coordinator model live (e.g. /model gpt-5.4-mini or /model gpt-5.4)'],
-  ['/effort', 'Set Coordinator reasoning effort live (low | medium | high) to tune speed & cost'],
+  ['/agents', 'Inspect available coding agents, 4h load & active Coordinator brain'],
+  ['/health', 'Inspect Coordinator brain, coding agents, Git workspace & database health'],
+  ['/dash', 'Render the TaskForge Control Plane status dashboard'],
+  ['/model', 'Show or switch Coordinator model live (e.g. /model gpt-5.4-nano or /model gpt-5.4)'],
+  ['/effort', 'Set Coordinator reasoning effort live (none | low | medium | high) to tune speed & cost'],
   ['/cost', 'Show session token usage, prompt-cache hit rate, and estimated USD cost'],
   ['/runs', 'List recent multi-agent worktree runs'],
   ['/recover', 'Recover project context from TaskForge, Claude, Codex, and Antigravity'],
@@ -330,6 +333,10 @@ export class AgenticShell {
 
   getCoordinator(): CoordinatorAgent {
     return this.coordinator;
+  }
+
+  getDatabase(): TaskForgeDatabase {
+    return this.db;
   }
 
   close(): void {
@@ -996,6 +1003,42 @@ export class AgenticShell {
         }),
       ];
       return theme.box('✦ Coordinator & Workers', cardLines, 72);
+    }
+    if (text === '/health') {
+      const [brain, reports, status] = await Promise.all([
+        this.modelClient.describe(),
+        AgentDetector.detect(this.agentRegistry.list()),
+        this.inRepo ? this.gitService.getStatus(this.repoRoot).catch(() => undefined) : Promise.resolve(undefined),
+      ]);
+      const quota = AgentQuotaTracker.getInstance();
+      const effort = this.modelClient.getReasoningEffort?.();
+      const readyCount = reports.filter((r) => r.ready && quota.isAvailable(r.id)).length;
+      const lines = [
+        `${colors.gray}Coordinator:${colors.reset} ${brain.ready ? `${colors.green}✔ ready${colors.reset}` : `${colors.yellow}⚠ ${brain.detail ?? 'unavailable'}${colors.reset}`} — ${brain.provider} (${brain.model}${effort ? ` · effort:${effort}` : ''})`,
+        `${colors.gray}Workers    :${colors.reset} ${readyCount}/${reports.length} ready`,
+        `${colors.gray}Git Repo   :${colors.reset} ${this.inRepo ? `${status?.currentBranch ?? 'git'} (${status?.isClean ? 'clean' : `${status?.uncommittedFiles.length ?? 0} uncommitted`})` : 'not a git repository'}`,
+        `${colors.gray}Database   :${colors.reset} ${this.usingMemoryDb ? ':memory:' : this.resolveDbPath()}`,
+        '',
+        ...reports.map((r) => {
+          const ok = r.ready && quota.isAvailable(r.id);
+          return theme.agentPill(r.id, r.name, ok, r.quotaStatus, r.quotaReason, r.resetAt);
+        }),
+      ];
+      return theme.box('✦ TaskForge System Health', lines, 72);
+    }
+    if (text === '/dash' || text === '/status') {
+      const [reports, status] = await Promise.all([
+        AgentDetector.detect(this.agentRegistry.list()),
+        this.inRepo ? this.gitService.getStatus(this.repoRoot).catch(() => undefined) : Promise.resolve(undefined),
+      ]);
+      return TuiDashboard.render({
+        repoRoot: this.repoRoot,
+        branch: status?.currentBranch ?? this.lastKnownBranch ?? 'no-git',
+        headCommit: status?.headCommit ?? '0000000',
+        isClean: status?.isClean ?? true,
+        gitAvailable: this.inRepo,
+        agents: reports,
+      });
     }
     if (text === '/model' || text.startsWith('/model ')) {
       const requested = text.slice('/model'.length).trim();
