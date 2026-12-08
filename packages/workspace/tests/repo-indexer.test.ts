@@ -242,6 +242,12 @@ export const ok = Boolean(verifyJwtToken);
         '.ts',
       );
       expect(invalid).toEqual([]);
+      const templateSource = [
+        'const example = ' + String.fromCharCode(96),
+        "import { imaginary } from './phantom.js'",
+        String.fromCharCode(96) + ';',
+      ].join('\n');
+      expect(extractModuleEdges(templateSource, '.ts')).toEqual([]);
       fs.writeFileSync(path.join(tmpDir, 'src/auth/barrel.ts'), "export { late } from './later.js';\n");
       indexer.index();
       expect(indexer.getReexports('src/auth/barrel.ts')).toEqual([]);
