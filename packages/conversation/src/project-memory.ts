@@ -41,7 +41,7 @@ function safeDirectory(repoRoot: string): string {
   return dir;
 }
 function withMemoryLock<T>(repoRoot: string, action: () => T): T {
-  const dir = safeDirectory(repoRoot);
+  safeDirectory(repoRoot);
   const lock = resolveSafeWorkspacePath(canonicalRoot(repoRoot), '.taskforge/.memory.lock');
   const deadline = Date.now() + 2_000;
   let fd: number | undefined;
@@ -200,7 +200,7 @@ export function formatProjectMemoryDisplay(repoRoot: string): string {
 }
 export function parseNaturalMemoryCapture(rawText: string): { text: string; language: 'pt' | 'en' } | undefined {
   const text = rawText.trim();
-  if (!text || /^[\/@!]/.test(text) || text.length > 260 || text.endsWith('?')) return undefined;
+  if (!text || /^[/@!]/.test(text) || text.length > 260 || text.endsWith('?')) return undefined;
   const pt = /^(?:lembr[ae](?:-se)?|memoriz[ae]|anot[ae]|guard[ae])\s+(?:que|sempre\s+que)\s+(.{8,240})$/i.exec(text);
   if (pt) return { text: pt[1].trim(), language: 'pt' };
   const en = /^(?:remember|memorize|note)\s+that\s+(.{8,240})$/i.exec(text);
