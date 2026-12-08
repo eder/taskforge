@@ -60,6 +60,7 @@ describe('schema migrations', () => {
     const db = new TaskForgeDatabase(dbPath);
     expect(db.hasColumn('cost_tracking', 'planned_estimated_tokens')).toBe(true);
     expect(db.hasColumn('assignments', 'completion_reason')).toBe(true);
+    expect(db.hasColumn('task_id_reservations', 'run_id')).toBe(true);
     db.close();
     expect(userVersion()).toBeGreaterThan(0);
   });
@@ -71,6 +72,7 @@ describe('schema migrations', () => {
 
     expect(db.hasColumn('cost_tracking', 'total_tokens')).toBe(true);
     expect(db.hasColumn('assignments', 'completion_reason')).toBe(true);
+    expect(db.hasColumn('task_id_reservations', 'run_id')).toBe(true);
     const cost = db
       .prepare("SELECT input_tokens, usage_source FROM cost_tracking WHERE id = 'c1'")
       .get();

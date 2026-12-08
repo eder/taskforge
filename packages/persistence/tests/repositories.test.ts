@@ -287,4 +287,24 @@ describe('Persistence - SQLite Repositories', () => {
     expect(report.totalTasks).toBeGreaterThanOrEqual(1);
     expect(typeof report.latencyMs).toBe('number');
   });
+  it('rejects duplicate create without deleting assignments or executions', () => {
+    runRepo.create('run-a');
+    runRepo.create('run-b');
+    const original = { id: 'TASK-SHARED', runId: 'run-a', title: 'A', description: 'Original', type: 'implementation' as const, status: 'running' as const };
+    taskRepo.create(original);
+    assignmentRepo.create({ id: 'asgn-a', taskId: original.id, agentId: 'claude', role: 'implementer', objective: 'A', status: 'running' }, 'run-a');
+    executionRepo.create({ id: 'exec-a', runId: 'run-a', taskId: original.id, assignmentId: 'asgn-a', agentId: 'claude' });
+    expect(() => taskRepo.create({ ...original, runId: 'run-b', title: 'B' })).toThrow('another run');
+    expect(() => taskRepo.create(original)).toThrow('already exists');
+    expect(taskRepo.get(original.id)?.title).toBe('A');
+    expect(assignmentRepo.listByRun('run-a')).toHaveLength(1);
+    expect(executionRepo.listByTask(original.id)).toHaveLength(1);
+  });
+
+  it('rolls back a standalone create when a dependency does not exist', () => {
+    runRepo.create('run-atomic');
+    expect(() => taskRepo.create({ id: 'TASK-PARTIAL', runId: 'run-atomic', title: 'T', description: 'T', type: 'implementation', status: 'accepted', dependencies: ['MISSING'] })).toThrow();
+    expect(taskRepo.get('TASK-PARTIAL')).toBeUndefined();
+  });
+
 });
