@@ -536,6 +536,15 @@ export class RepositoryIndexer {
         : ':memory:');
 
     if (dbPath !== ':memory:') {
+      if (!options.databasePath) {
+        // The index is a derived cache, but must never escape the checkout via
+        // a symlinked .taskforge directory.
+        const safeIndex = resolveSafeWorkspacePath(this.repoRoot, DEFAULT_INDEX_FILENAME);
+        const directory = path.dirname(safeIndex);
+        if (fs.existsSync(directory) && fs.lstatSync(directory).isSymbolicLink()) {
+          throw new Error('Refusing symlinked repository index directory.');
+        }
+      }
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
