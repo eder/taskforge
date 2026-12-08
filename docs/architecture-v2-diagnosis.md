@@ -216,11 +216,23 @@ flowchart TD
 | **Fase 2** | **Tools Locais + Multi-Agente Read-Only sem Git**: `list_dir`, `read_file`, `search_files`, `write_file`, `run_shell`, `git_inspect`, `list_agents`, `dispatch_readonly_agents` | Cenário real do `interviewer` (ler 4 specs em paralelo com Antigravity + Codex sem repo Git; rodar `git init` sob confirmação com guarda anti-pasta-pai) verificado de ponta a ponta | **CONCLUÍDA** |
 | **Fase 3** | **Integração do Motor Worktree + Delivery como Tools**: `dispatch_worktree_tasks`, `list_runs`, `inspect_run`, `deliver_work` (`diff`, `apply`, `open_pr`, `edit_pr`, `inspect_pr`, `commit`, `discard`, `undo`) | Execução real em worktree isolado + `list_runs` + `inspect_run` + `deliver_work` (`diff`, `apply`) + `/undo` verificados de ponta a ponta | **CONCLUÍDA** |
 | **Fase 4** | **Cutover Direto da REPL Padrão (`tf`)**: `AgenticShell` (`packages/conversation/src/v2/agentic-shell.ts`, 624 linhas) assumindo o comando padrão `tf` em `apps/cli/src/cli.ts` (com `--legacy` temporário de contingência) | `tf` inicia direto na v2; smoke test real do binário compilado, build, typecheck, lint e suíte completa verdes | **CONCLUÍDA** |
-| **Fase 5** | **Poda do Legado & Desacoplamento Final (após dogfooding em uso real)**: remover `interactive-shell.ts` (6.3k linhas), `operator-agent.ts`, `voice`, `daemon`, `debate-council` monolítico e regexes legados; migrar `TaskForgeClient` / `tf ui` / MCP para o kernel v2 | Redução drástica de código em `packages/conversation`, suíte completa verde, docs atualizados | **PRÓXIMA (após dogfooding)** |
+| **Fase 5** | **Poda do Legado & Desacoplamento Final**: remover `interactive-shell.ts` (6.3k linhas) e módulos v1 obsoletos (`voice`, `daemon`, `debate-council`, `direct-agent-*`, `shell-formatters`, etc.); migrar `TaskForgeClient` / `tf ui` / MCP / `tf health` para o kernel v2 | Redução drástica de código em `packages/conversation`, suíte completa verde, docs atualizados | **CONCLUÍDA** |
 
 ---
 
 ## 7. Diário de Evolução (Estado Atual)
+
+### 2026-12-02 — Fase 5 concluída: Poda do Legado & Desacoplamento Final (~25k linhas removidas)
+- **Poda definitiva da shell v1 e módulos descontinuados (22 arquivos-fonte em `packages/conversation/src/`):**
+  - Removidos `interactive-shell.ts` (6.316 linhas), `direct-agent-session.ts`, `debate-council.ts`, `conversational-intent-classifier.ts`, `direct-agent-router.ts`, `direct-git-actions.ts`, `direct-checkpoint.ts`, `shell-formatters.ts`, `control-plane-supervisor.ts`, `cockpit-panels.ts`, `daemon-scheduler.ts`, `background-jobs.ts`, `focused-run-advisor.ts`, `focused-run-resolver.ts`, `github-autopilot.ts`, `lifecycle-hooks.ts`, `problem-size-router.ts`, `project-skills.ts`, `run-focus.ts`, `smart-auto-dispatcher.ts`, `smart-delivery.ts` e `voice-input.ts`, junto com 40 suítes de testes exclusivamente ligadas ao legado v1.
+  - Removida a dependência obsoleta de `@taskforge/operator` em `packages/conversation/package.json` e `packages/conversation/tsconfig.json`.
+  - Removidos comandos/flags legados do CLI (`--legacy`, `tf daemon`, `tf schedule`) em `apps/cli/src/cli.ts`.
+- **Desacoplamento e migração sobre o kernel v2 (`AgenticShell`) conforme ADR-5:**
+  - `TaskForgeClient` (`packages/conversation/src/sdk.ts`) migrado de `InteractiveShell` para `AgenticShell`.
+  - `LocalWebCockpitServer` (`tf ui`) desacoplado de `daemon-scheduler.ts` e validado em testes de integração ao lado do `TaskForgeMcpServer` (`tf mcp serve`).
+  - `AgenticShell` ganhou os comandos `/health` (usado também por `tf health`), `/dash` (via `TuiDashboard`) e `getDatabase()`, com catálogo limpo de 14 comandos em `slash-menu.ts`.
+  - Testes E2E (`e2e-phases6-13`, `e2e-phases20-22`, `e2e-spec-v2`) migrados para `AgenticShell` + nova suíte `packages/conversation/tests/v2-platform-integrations.test.ts`.
+- **Verificação:** `pnpm build`, `pnpm typecheck`, `pnpm lint` (`--max-warnings 0`), `pnpm test` (`138/138` arquivos, `952 passed`) e smoke test real do binário `tf` (`/health`, `/dash`, `/help`, `tf health`) todos verdes.
 
 ### 2026-12-01 — Dogfooding #3 + Economia de Tokens & OpenAI Prompt Caching na v2
 - **Autocomplete de `/` + Timeout/Failover robusto:**

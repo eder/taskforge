@@ -8,7 +8,6 @@ import { loadLivingPlan } from './living-plan.js';
 import { addProjectMemoryEntry, loadProjectMemory } from './project-memory.js';
 import { DirectTelemetryStore } from './direct-telemetry.js';
 import { SpecialtyRouter } from './specialty-router.js';
-import { ScheduleStore } from './daemon-scheduler.js';
 import { loadMultiRepoWorkspace } from './multi-repo.js';
 
 export interface LocalWebCockpitOptions {
@@ -111,7 +110,7 @@ export class LocalWebCockpitServer {
     const livingPlan = loadLivingPlan(this.options.repoRoot) ?? null;
     const memory = loadProjectMemory(this.options.repoRoot);
     const councils = listCouncilReports(this.options.repoRoot);
-    const schedules = new ScheduleStore(this.options.repoRoot).list();
+    const schedules: unknown[] = [];
     const multiRepo = loadMultiRepoWorkspace(this.options.repoRoot) ?? null;
 
     return {

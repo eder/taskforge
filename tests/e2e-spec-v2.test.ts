@@ -20,7 +20,7 @@ import { VerificationRunner } from '@taskforge/verification';
 import { IntegrationService } from '@taskforge/integration';
 import { PermissionEngine, QuestionRouter, InteractionGateway } from '@taskforge/execution';
 import { DeterministicScheduler } from '@taskforge/scheduler';
-import { InteractiveShell } from '@taskforge/conversation';
+import { AgenticShell } from '@taskforge/conversation';
 import { getDefaultConfig } from '@taskforge/shared';
 import { createCli } from '../apps/cli/src/cli.js';
 
@@ -483,39 +483,49 @@ describe('TaskForge Spec v2: Agent Interaction Gateway & Human-in-the-Loop', () 
     });
   });
 
-  describe('6. Conversational Approvals in Interactive Shell', () => {
-    it('processes natural language approvals: "allow installation only for this task"', async () => {
-      const shell = new InteractiveShell({
+  describe('6. PolicyGate Approvals in v2 AgenticShell', () => {
+    it('pauses mutating tool calls for confirmation and executes cleanly on approval', async () => {
+      let turn = 0;
+      const shell = new AgenticShell({
         repoRoot: testRepoRoot,
         database: db,
+        modelClient: {
+          id: 'scripted',
+          async describe() {
+            return { provider: 'OpenAI', model: 'gpt-5.4-nano', ready: true };
+          },
+          async generateTurn() {
+            if (turn++ === 0) {
+              return {
+                text: '',
+                providerLabel: 'OpenAI (gpt-5.4-nano)',
+                toolCalls: [
+                  {
+                    id: 'w-e2e-1',
+                    name: 'write_file',
+                    args: { path: 'approved-by-gate.txt', mode: 'overwrite', content: 'ok\n' },
+                  },
+                ],
+              };
+            }
+            return {
+              text: 'Approved file written cleanly.',
+              providerLabel: 'OpenAI (gpt-5.4-nano)',
+              toolCalls: [],
+            };
+          },
+        },
       });
 
-      // Inject pending interaction
-      const interactionRepo = new InteractionRepository(db);
-      interactionRepo.createRequest({
-        id: 'req-conv-1',
-        runId: 'run-conv',
-        taskId: 'TASK-14',
-        assignmentId: 'asgn-14',
-        agentId: 'codex',
-        type: 'permission',
-        prompt: 'Agent wants to install: @fastify/oauth2',
-        category: 'commands',
-        resource: '@fastify/oauth2',
-        status: 'pending',
-        priority: 'normal',
-        createdAt: new Date().toISOString(),
-      });
-
-      // Query /pending (defaults to English)
-      const pendingResponse = await shell.handleInput('/pending');
-      expect(pendingResponse).toContain('Pending interactions awaiting approval');
-      expect(pendingResponse).toContain('@fastify/oauth2');
-
-      // Operator natural approval
-      const approvalResponse = await shell.handleInput('allow installation only for this task');
-      expect(approvalResponse).toContain('allowed');
-      expect(approvalResponse).toContain('scope: task');
+      try {
+        const ask = await shell.handleInput('create approved-by-gate.txt');
+        expect(ask).toContain('Approval Required');
+        const done = await shell.handleInput('allow');
+        expect(done).toContain('Approved file written cleanly.');
+        expect(fs.readFileSync(path.join(testRepoRoot, 'approved-by-gate.txt'), 'utf8')).toBe('ok\n');
+      } finally {
+        shell.close();
+      }
     });
   });
 
