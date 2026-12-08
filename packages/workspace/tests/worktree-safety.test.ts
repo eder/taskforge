@@ -70,7 +70,7 @@ describe('Worktree isolation and cleanup safety', () => {
     expect(output.trim().split('\n')).toEqual([
       'candidate scoped:candidate unscoped', 'candidate unscoped', 'shared external',
     ]);
-    expect(fs.realpathSync(path.join(wt.path, 'apps/app/node_modules/@demo/scoped'))).toBe(path.join(wt.path, 'packages/scoped'));
+    expect(fs.realpathSync(path.join(wt.path, 'apps/app/node_modules/@demo/scoped'))).toBe(fs.realpathSync(path.join(wt.path, 'packages/scoped')));
     expect(fs.realpathSync(path.join(wt.path, 'apps/app/node_modules/@vendor/external'))).toBe(
       fs.realpathSync(path.join(root, 'apps/app/node_modules/@vendor/external')),
     );
