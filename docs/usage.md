@@ -1,6 +1,8 @@
-# TaskForge Usage Guide
+# TaskForge Legacy Orchestration Usage Guide
 
-This guide covers the core TaskForge orchestrated workflow from local setup through pull-request delivery.
+This guide covers the retained orchestrated workflow from local setup through pull-request delivery. Its interactive examples use **`tf --legacy`**; standalone commands such as `tf plan`, `tf resume`, and `tf apply` remain available.
+
+**The default `tf` command opens the V2 agent CLI.** Start with the [modern agent CLI guide](modern-agent-cli.md) for plan/code modes, durable conversations, `/sessions`, `/new`, `/resume <id>`, `/fork`, project skills, and the headless `AgentSession` API. V2 session plans and session resumption are separate from the task plans and run recovery described here.
 
 > **Looking for Direct Mode, Debate Councils, Living Plans, or Platform Integrations?**
 > - [Direct Mode, Pipelines & Debate Council](direct-mode-and-workflows.md) — Smart Auto-Dispatch, `@agent`, `@a -> @b`, `@a <-> @b`, `--edit` + `mix`, `/tdd`, `/council`, `/undo`, `/model`, `/memory`, `/skills`, `&` background jobs, `/voice`, and GitHub Autopilot (`/fix-ci`, `/review-pr`, `/issue`).
@@ -100,7 +102,7 @@ Inside the interactive shell, the equivalent operational view is:
 /health
 ```
 
-## 2. Start TaskForge in a repository
+## 2. Start the legacy shell in a repository
 
 You can start `tf` from any sub-folder of the repository (for example `zaira/server`). TaskForge works from the **project root**, the enclosing git repository, so it always uses the same `.taskforge/` (database, runs, config) and prints `TaskForge: using the project root ... (you are in server)` when that differs from where you are. Set `TASKFORGE_PROJECT_ROOT=/path` to choose the root explicitly.
 
@@ -108,7 +110,7 @@ TaskForge operates on the Git repository in your current working directory.
 
 ```bash
 cd /path/to/your-project
-tf
+tf --legacy
 ```
 
 At startup, TaskForge detects the repository, Git state, configured router, installed agent harnesses, and known provider availability.
@@ -737,10 +739,10 @@ An ambiguous fragment is refused with the matching ids rather than guessed.
 
 ### Continuing and starting fresh
 
-TaskForge does not keep a chat transcript; what carries over is the run history. When you open `tf`, it prints `Continuing from run-… (3h ago: <goal>)` for the newest run still within `context.maxAgeHours`, and requests that depend on it get its report automatically (see "Context between runs").
+In this legacy orchestrated workflow, carry-over comes from run history. When you open `tf --legacy`, it can offer the newest recent run as context, and requests that depend on it get its report automatically (see "Context between runs"). The default V2 CLI instead persists bounded conversation snapshots and plans; see [durable work sessions](modern-agent-cli.md#durable-work-sessions).
 
 - `/clear` starts fresh: earlier runs stop being used as context for new requests, and a plan waiting for approval is discarded. Nothing is deleted: `/runs`, `tf resume`, `tf apply` and `tf inspect` still see every run. A run that is executing is left alone.
-- `tf --new` opens the REPL already cleared.
+- `tf --legacy --new` opens the legacy REPL already cleared.
 
 List runs:
 

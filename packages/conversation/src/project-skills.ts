@@ -10,6 +10,15 @@ export interface ProjectSkill {
   body: string;
 }
 
+export interface ProjectSkillDiscoveryOptions {
+  /** Optional guarded readers for consumers with a stricter context budget. */
+  readFile?: (absolutePath: string) => string | undefined;
+  readDirectory?: (absolutePath: string) => fs.Dirent[];
+  maxSkills?: number;
+  /** Optional normalized name filter, applied before reading any skill body. */
+  name?: string;
+}
+
 const SKILL_LOCATIONS: Array<{ relDir: string; source: ProjectSkill['source'] }> = [
   { relDir: path.join('.taskforge', 'skills'), source: 'taskforge' },
   { relDir: path.join('.claude', 'commands'), source: 'claude' },
@@ -38,19 +47,26 @@ function firstHeadingOrLine(text: string): string {
  * `.claude/commands/`, and `.agents/skills/` so a single skill works with ANY
  * agent (`@codex`, `@agy`, `@claude`, `@all`, or `auto`).
  */
-export function discoverProjectSkills(repoRoot: string): ProjectSkill[] {
+export function discoverProjectSkills(
+  repoRoot: string,
+  options: ProjectSkillDiscoveryOptions = {},
+): ProjectSkill[] {
   const byName = new Map<string, ProjectSkill>();
 
   for (const loc of SKILL_LOCATIONS) {
+    if (byName.size >= (options.maxSkills ?? Infinity)) break;
     const dir = path.join(repoRoot, loc.relDir);
     if (!fs.existsSync(dir)) continue;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = options.readDirectory
+        ? options.readDirectory(dir)
+        : fs.readdirSync(dir, { withFileTypes: true });
     } catch {
       continue;
     }
     for (const entry of entries) {
+      if (byName.size >= (options.maxSkills ?? Infinity)) break;
       let skillName: string | undefined;
       let filePath: string | undefined;
 
@@ -65,9 +81,12 @@ export function discoverProjectSkills(repoRoot: string): ProjectSkill[] {
         }
       }
 
-      if (!skillName || !filePath || byName.has(skillName)) continue;
+      if (!skillName || !filePath || byName.has(skillName) || (options.name && options.name !== skillName)) continue;
       try {
-        const raw = fs.readFileSync(filePath, 'utf8');
+        const raw = options.readFile
+          ? options.readFile(filePath)
+          : fs.readFileSync(filePath, 'utf8');
+        if (raw === undefined) continue;
         const { description, body } = parseFrontmatter(raw);
         if (!body) continue;
         byName.set(skillName, {
