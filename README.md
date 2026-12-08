@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  Open-source local-first control plane for coordinating Claude Code, Codex CLI, Google Antigravity, and local Ollama models — from fast direct multi-agent pipelines & Debate Councils to Living Plans, isolated parallel worktrees, verification, and Git delivery.
+  Open-source local-first agent runtime with planning and coding modes, durable work sessions, and a multi-agent engine for isolated worktrees, verification, and Git delivery.
 </p>
 
 <p align="center">
@@ -17,13 +17,11 @@
 
 TaskForge does not try to be another coding model. It sits above the coding-agent CLIs you already use and turns them into a supervised engineering workflow.
 
-You describe the outcome. TaskForge plans the work, selects agents, creates isolated Git workspaces, streams execution, handles recoverable failures, verifies results, integrates successful work, and keeps delivery explicit.
-
-> **Autonomous, not uncontrolled.**
+The default `tf` command opens the **V2 agent CLI**. Its coordinator can inspect the repository, maintain a durable plan, propose local edits, or delegate parallel tasks to the multi-agent Git-worktree engine. Session state and permissions are controlled by the same headless `AgentSession` runtime that embedded clients and `TaskForgeClient` can drive.
 
 > [!WARNING]
 > **TaskForge is experimental (beta).** Use it on a test repository, or inside a container or VM, until you trust it.
-> The agents run as your user with **no sandbox**: they can read anything you can read (for example `~/.ssh`, `~/.aws`, your shell history). Orchestrated changes are delivered explicitly (`/apply`, `tf apply`, `/pr`); approved local tools and legacy Direct Mode edits can modify the active working tree. See [Safety](#safety-read-this-first) and [SECURITY.md](SECURITY.md).
+> The agents run as your user with **no sandbox**: they can read anything you can read (for example `~/.ssh`, `~/.aws`, your shell history). Orchestrated changes are delivered through explicit tools or commands such as `tf apply` and `tf pr`; approved local tools can modify the active working tree. See [Safety](#safety-read-this-first) and [SECURITY.md](SECURITY.md).
 
 ## Quick start
 
@@ -32,14 +30,13 @@ You describe the outcome. TaskForge plans the work, selects agents, creates isol
 - **Node.js 22+** (`node -v`)
 - **Git** (`git --version`)
 - **pnpm 12+** (run `corepack enable` to activate the pinned version automatically)
-- **At least one supported coding-agent CLI** installed and authenticated (no `OPENAI_API_KEY` is required to get started):
+- **Claude Code or Codex CLI** installed and authenticated for a coordinator that uses your existing CLI access, with no API key required:
   - [Claude Code](https://docs.anthropic.com/en/docs/agents-and-tools/claude-code/overview) — `claude`
   - [OpenAI Codex CLI](https://github.com/openai/codex) — `codex`
-  - [Google Antigravity](https://antigravity.google/) — `agy`
-  - *(Optional, local/air-gapped)* [Ollama](https://ollama.com/) — `@ollama` (full local coding agent, zero-cost solution arbiter & local `router.provider: ollama` planner/coordinator)
+- **Optional providers:** [Google Antigravity](https://antigravity.google/) (`agy`) can execute worker assignments, but does not provide the V2 structured coordinator bridge. [Ollama](https://ollama.com/) can serve a local coordinator or coding worker when configured. OpenAI and Gemini API coordinators are also supported.
 
 > [!TIP]
-> **No OpenAI API key required.** TaskForge works out of the box with whichever agent CLI(s) you already have signed in. Setting `TASKFORGE_OPENAI_API_KEY` (or a local OpenAI-compatible gateway) is optional and speeds up complex multi-task planning.
+> **No API key required for the CLI coordinator.** Set `coordinator.provider: cli` to use eligible Claude Code/Codex CLI sessions exclusively. This setting never falls back to a paid API. The default `auto` selection can use configured API providers or a local Ollama instance before trying the CLI bridge. See the [provider guide](docs/modern-agent-cli.md#choose-the-coordinator).
 
 ### Install from source
 
@@ -76,29 +73,24 @@ Enter any Git repository and verify your environment:
 cd /path/to/your-project
 tf setup       # guided first-time checks: environment, optional .taskforge/config.yaml, smoke test
 tf selftest    # optional: proves edit → verify → integrate → apply → undo on a throwaway repo
-tf
+tf --plan      # open the default agent CLI in inspection/planning mode
 ```
 
-Inside `tf`, you start in **`auto ▸`** (Smart Auto-Dispatch):
+Inside the default agent CLI:
 
 ```text
-# 1. Quick direct question or edit (fast, streamed, auto-checkpointed)
-auto ▸ explain how authentication works in #src/auth.ts
-
-# 2. Chain two agents directly (implement → independent review)
-auto ▸ @codex -> @claude add input validation to #src/routes/orders.ts
-
-# 3. Convene a 3-round architectural Debate Council across your ready agents
-auto ▸ /council should we store session state in Redis or Postgres?
-
-# 4. Full orchestrated plan (isolated worktrees, verification, explicit /diff /apply /pr)
-auto ▸ fix the duplicate payment race condition and add regression coverage
-
-# 5. Open the strictly-local Web Cockpit (127.0.0.1) in your browser
-auto ▸ /ui
+/agents
+/plan Inspect the authentication flow and plan a fix for expired sessions
+/code Implement the plan and run the relevant tests
+/sessions
+/fork Try a smaller implementation
+/new Review the payment retry path
+/resume <session-id-from-/sessions>
 ```
 
-TaskForge routes quick questions and `@agent` directives straight to Direct Mode (with automatic `/undo` checkpoints), and proposes a structured plan before writable multi-task orchestration.
+Plan mode permits inspection and plan updates. Code mode permits implementation subject to tool approvals. Read the proposed command or edit before approving it; local tools act on the current checkout. A conversation fork copies context and the plan into another session **in the same working directory**.
+
+Use `tf --resume <session-id>` to reopen a saved session directly, or `tf --new` to start a new one. Without either flag, `tf` continues the latest saved session when available; a new session defaults to code mode. The [modern agent CLI guide](docs/modern-agent-cli.md) covers permissions, persistence, skills, streaming, and the headless API.
 
 <details>
 <summary><strong>Install troubleshooting</strong></summary>
@@ -114,50 +106,28 @@ TaskForge routes quick questions and `@agent` directives straight to Direct Mode
 
 - **No sandbox.** Agents are the CLIs you already have (`claude`, `codex`, `agy`) running as your user. TaskForge limits what it forwards to them and what it integrates; it does not stop an agent process from reading files your user can read, and writes outside its worktree are not prevented or detected. Use a test repository, or run TaskForge inside a container or VM, especially with code you did not write.
 - **Container mode.** `docker build -t taskforge .` then, from the project to work on, `scripts/tf-container.sh` runs TaskForge and all its parallel agents in one container that cannot see your host `HOME`. Pass provider keys as `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`; sign-ins done with the host CLIs are not available inside. It does not limit network access or protect the mounted repository (see [SECURITY.md](SECURITY.md)). The image includes Claude Code and Codex; add Antigravity in a derived image.
-- **Orchestrated delivery is explicit.** Orchestrated work happens in isolated Git worktrees and an integration branch. `/apply`, `tf apply` and `/pr` are separate commands, `/apply` stops when the changes were not fully verified, and `tf undo` reverses an applied run with a revert commit. Approved local tools and legacy Direct Mode edits can modify your active working tree. Read-only agent queries do not commit or discard existing changes.
-- **Spend is capped by default, and teams are off.** The default `economy` profile uses one agent per task and stops starting new tasks after 1,000,000 tokens (`execution.profile: standard` allows an author plus a reviewer and 2,000,000; `thorough` up to three agents and 4,000,000; `execution.tokenBudget: 0` turns the cap off). It only counts usage the agent reports, so also watch your provider's own limits. Every run ends by printing what it used.
-- **Your own approval stays in the loop.** Writable plans are shown before they run, and agents ask before actions that need a permission.
+- **Plan mode is enforced at the tool boundary.** `tf --plan` or `/plan <goal>` allows inspection and session plan updates while blocking workspace edits, mutating shell commands, delegated writes, and delivery. `/code` enables implementation under the approval policy. `--yes` and `/auto on` do not override plan mode.
+- **Orchestrated delivery is explicit.** Orchestrated work happens in isolated Git worktrees and an integration branch. Inspect and deliver it through the V2 coordinator's tools or standalone `tf apply` / `tf pr`. Approved local tools modify your active working tree directly. `/undo` reverses an applied orchestrated run; it does not roll back arbitrary local file edits.
+- **Orchestrated runs have a reported-token budget by default.** The default `economy` profile uses one agent per task and stops starting new tasks after 1,000,000 reported tokens (`standard`: 2,000,000; `thorough`: 4,000,000; `execution.tokenBudget: 0` disables that cap). This is an orchestration limit, not a provider billing limit or a global coordinator spending ceiling.
+- **Saved sessions contain local project data.** `.taskforge/sessions/` holds conversation context, tool arguments/results, and plans. Keep it private. Resume restores context without replaying tools; approval grants are not restored. See the [session guide](docs/modern-agent-cli.md#durable-work-sessions).
 
 ### Known limits
 
 - Release candidate (`1.0.0-rc.1`): interfaces and configuration may still evolve before `1.0.0` GA.
 - Tested on macOS and in CI on Linux (Node 22 and 24). Windows is not supported or tested.
-- Deciding whether a request is read-only, and whether it refers to an earlier run, uses your planner model and works in any language. Without a model (no `OPENAI_API_KEY`) only English and Portuguese phrases are recognised for read-only requests, and only very short messages count as follow-ups.
-- Conversational commands ("yes", "no", "pause", "who is available?") are keyword-based and understood in English and Portuguese only. Anything else is treated as a new request for the planner, so in other languages use the slash commands (`/approve`, `/reject`, `/pause`, `/apply`, …). A bare constraint such as "do not change .env files" typed while nothing is running is still recorded as a constraint rather than as a request.
+- V2 coordinator text streams incrementally through the OpenAI client. Gemini, Ollama, and CLI bridges currently return complete coordinator responses; worker output has separate streaming support.
+- Session snapshots retain bounded current context, including the current tool-call/result history. Compaction can replace older context with a summary; snapshots are not an append-only audit log.
 - `tf doctor` (and the agent list at startup) asks Claude Code (`claude auth status`) and Codex (`codex login status`) whether they are signed in, with no model call, and shows a signed-out agent as not ready with the command to sign in. Antigravity has no status command, so it is reported as installed only, and a quota that has not failed yet cannot be known without a real call: quota is shown from failures TaskForge has already seen.
 - Verification only helps if the project has check commands. `tf setup` / `tf init --check` configure and test them; a change that passed with no checks run is reported as **not verified**.
 
 ## What happens after a prompt
 
-```text
-You
- │
- │  "Fix the retry bug and add regression tests"
- ▼
-TaskForge
- │
- ├─ reads repository context and project instructions
- ├─ classifies the execution intent (patterns + planner model, any language; stricter wins)
- ├─ builds a task graph
- ├─ selects the minimum useful agent team
- ├─ creates isolated Git worktrees
- │
- ├─ Claude Code
- ├─ Codex CLI
- └─ Google Antigravity
- │
- ├─ streams execution into one terminal
- ├─ handles human questions and permissions
- ├─ verifies completion and repository checks
- ├─ retries recoverable failures with evidence
- ├─ reassigns when bounded recovery requires it
- └─ integrates verified work into a run branch
-                    │
-                    ▼
-             /diff  /apply  /pr
-```
+1. `AgentSession` restores the selected conversation and plan, then supplies the active mode and bounded repository context to the coordinator.
+2. The model returns text or proposes tools. Deterministic validation checks their arguments, permissions, and execution limits before they run.
+3. The coordinator can inspect local files, update the plan, request a local edit, or delegate a scoped task graph to the multi-agent worktree engine. Only delegated orchestration creates task worktrees.
+4. Tool proposals and completed results are checkpointed into the session. Verification and delivery remain explicit tool operations; a final model reply alone is not evidence that tests ran.
 
-The coding agents remain responsible for understanding and changing code. TaskForge owns the workflow around them: process state, isolation, orchestration, recovery, verification, and delivery.
+The worktree engine still owns task scheduling, provider processes, scope checks, recovery, verification, and integration. The session runtime supplies a common lifecycle for terminal and embedded clients.
 
 ## Why TaskForge
 
@@ -180,69 +150,28 @@ TaskForge is designed to remove that coordination overhead while preserving expl
 
 | Capability | What TaskForge does |
 | --- | --- |
-| Smart Auto-Dispatch & Direct Mode | Fast conversational prompts (`auto`, `@claude`, `@codex`, `@agy`, `@ollama`, `@all`, `@smart`) with live streaming, `#file` & `#image` attachments, SQLite sessions, and instant `/undo` checkpoints |
-| Multi-Agent Pipelines & TDD | Chain agents inline (`@a -> @b` implement→review, `@a <-> @b` debate, `@a @b --edit` competitive worktrees with hybrid per-file `mix`, `/tdd` adversarial Red→Green) |
-| 3-Round Debate Council | `/council` runs independent proposals, dedicated per-solution cross-critiques, refinements, Round 4+ follow-ups, `.taskforge/councils/*.md` transcripts, and 1-Enter handoff |
-| Living Plan & Wave Execution | Domain-agnostic `.taskforge/plan.md` (`/blueprint`) with greenfield detection, deterministic Wave 2 parallel fan-out, and seamless wave transitions |
-| Natural-language orchestration | Turns an engineering goal into structured tasks, dependencies, contracts, and acceptance criteria |
-| Repository instructions & Memory | Discovers `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, unified `/skills`, and durable cross-agent `.taskforge/memory.md` |
-| Isolated parallel worktrees | Runs writable tasks in separate Git worktrees with collision-free per-worktree port blocks (`.taskforge.env`) and a Peer Mailbox + advisory file locks |
-| Live supervision & Local Web Cockpit | Streams activity in one terminal (`tf`, `tf dash --stream`) or in the strictly-local `127.0.0.1` Web Cockpit (`tf ui` / `/ui`) |
-| Completion Gate & Verification | Separates “process exited” from “task complete”; runs tests, lint, typecheck, baseline diffing, review, and optional dual review |
+| Plan & Code modes | Explicit `/plan` (read-only inspection + durable plan updates) and `/code` (implementation under deterministic tool-approval boundaries) |
+| Durable resumable sessions | Versioned snapshots under `.taskforge/sessions/` with `/sessions`, `/new`, `/resume`, `/fork`, `tf --resume`, revision locking, and safe interruption recovery |
+| Smart Agent Router & multi-agent read/write | Routes across Claude Code, Codex CLI, Google Antigravity, and local Ollama using task difficulty, 4h quota pressure, historical performance, and wave spread |
+| Natural-language orchestration | Turns an engineering goal into structured tasks, dependencies, scope contracts, and acceptance criteria |
+| Repository instructions, Skills & Memory | Discovers `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, on-demand project skills (`list_project_skills`, `load_project_skill`), and durable `.taskforge/memory.md` |
+| Isolated parallel worktrees | Runs writable tasks in separate Git worktrees with candidate-local workspace package links, collision-free per-worktree port blocks (`.taskforge.env`), and Peer Mailbox + advisory file locks |
+| Live supervision & Local Web Cockpit | Interactive terminal UI with live streaming & status footer (`tf`, `/dash`, `tf dash --stream`) plus the strictly-local `127.0.0.1` Web Cockpit (`tf ui`) |
+| Completion Gate & Verification | Separates “process exited” from “task complete”; runs tests, lint, typecheck, baseline diffing, review, and sensitive-scope dual review |
 | Progressive recovery | Reuses failure evidence and candidate branches before reassigning to another healthy agent |
-| GitHub Autopilot & Explicit delivery | `/fix-ci`, `/review-pr`, `/issue`, plus controlled `/diff`, `/apply`, `/pr`, `/undo`, and `/discard` |
-| IDE, Automation & SDK | Stdio MCP server (`tf mcp serve`), local daemon & scheduler (`tf daemon`, `tf schedule`), lifecycle hooks & desktop notifications, `/voice`, `/multirepo`, and TypeScript `TaskForgeClient` SDK |
+| Explicit Git delivery | Controlled `deliver_work` (`diff`, `apply`, `open_pr`, `edit_pr`, `undo`, `discard`) and standalone `tf apply`, `tf pr`, `tf undo` |
+| Headless Runtime, IDE MCP & SDK | Embeddable `AgentSession`, `TaskForgeClient` TypeScript SDK, and stdio MCP server (`tf mcp serve`) |
 
-## Direct Mode, Pipelines & Debate Council
-
-Inside `tf`, you don't need full orchestration ceremony for every request. In default **`auto`** mode, TaskForge routes quick questions and single-agent work directly while keeping full multi-agent power one prefix away:
-
-```text
-# Direct addressing with #file autocomplete and #image attachments
-@codex fix the retry bug in #src/client.ts
-@claude inspect the layout issue shown in #screenshots/header.png
-@all compare Redis vs Postgres advisory locks for job deduplication
-
-# Multi-agent pipelines & competitive edits
-@codex -> @claude implement webhook signature verification and review edge cases
-@claude <-> @codex debate whether to split billing into a separate worker
-@claude @codex --edit refactor #src/parser.ts   # compare diffs, or mix fileA:#1 fileB:#2
-/tdd @claude -> @codex enforce 100 req/min rate limiting on /api/*
-
-# 3-round Multi-Agent Solution Debate Council
-/council migrate our single-tenant Postgres schema to multi-tenant isolation
-
-# Instant safety net, model tuning & cross-agent memory
-/model codex o3 high
-/memory add Always use pnpm and strict TypeScript
-/undo                         # instant Direct Mode checkpoint rollback
-```
-
-See [docs/direct-mode-and-workflows.md](docs/direct-mode-and-workflows.md) for the complete guide (including `/skills`, `/compact`, `&` background jobs, `/voice`, and GitHub Autopilot `/fix-ci`, `/review-pr`, `/issue`).
-
-## Living Plan & Phased Wave Execution
-
-For greenfield builds or multi-module milestones, use `/blueprint` (alias `/waves`) to create and evolve a Git-trackable `.taskforge/plan.md`:
-
-```text
-/blueprint Build a multi-tenant invoicing API with Stripe webhooks and PDF export
-/blueprint refine Add a dedicated audit-log slice to Wave 2
-/blueprint next    # Wave 1 foundation → auto-apply + re-scan → Wave 2 parallel fan-out → Wave 3 integration
-```
-
-Parallel worktrees automatically receive collision-free port blocks in `.taskforge.env` (`PORT`, `TASKFORGE_API_PORT`, `TASKFORGE_DB_PORT`) and coordinate via a file-backed Peer Mailbox (`.taskforge/mailbox/`). See [docs/living-plan-and-waves.md](docs/living-plan-and-waves.md).
-
-## Web Cockpit, MCP Server, Daemon & TypeScript SDK
+## Web Cockpit, MCP Server & TypeScript SDK
 
 TaskForge extends beyond the terminal while staying strictly local-first:
 
-- **Local Web Cockpit (`127.0.0.1`):** run `tf ui` (or `/ui` in the REPL) for live SSE status, visual diffs, Living Plan wave tracking, Debate Council transcripts, and memory management.
-- **MCP Server for IDEs:** run `tf mcp serve` to expose `taskforge_council`, `taskforge_blueprint`, `taskforge_memory`, `taskforge_run_direct`, `taskforge_checkpoints`, and `taskforge_status` to Cursor, VS Code, Claude Desktop, or Antigravity.
-- **Daemon & Recurring Schedules:** automate periodic audits or CI checks with `tf schedule add 6h "@codex audit security"` and `tf daemon start --ui-port 4310`.
-- **Programmatic TypeScript SDK:** drive pipelines, councils, blueprints, and memory from scripts via `TaskForgeClient`.
-- **Multi-Repo & Local Ollama:** coordinate sibling repos with `/multirepo` and run air-gapped local models with `@ollama`.
+- **Headless agent runtime (`AgentSession`):** embed the exact session, mode, approval, event, and cancellation lifecycle used by `tf` in custom apps or automation. See the [working example](docs/modern-agent-cli.md#embed-the-same-session-runtime).
+- **Programmatic TypeScript SDK (`TaskForgeClient`):** drive `AgenticShell`, project memory, blueprints, undo, and the local UI from TypeScript scripts (`@taskforge/conversation`).
+- **Local Web Cockpit (`127.0.0.1`):** run `tf ui` for live SSE status, visual diffs, Living Plan tracking, and memory management protected by Host/Origin checks and per-session action tokens.
+- **MCP Server for IDEs:** run `tf mcp serve` to expose TaskForge workspace status, memory, and execution tools over stdio JSON-RPC 2.0 to Cursor, VS Code, Claude Desktop, or Antigravity.
 
-See [docs/platform-integrations.md](docs/platform-integrations.md) for copy-pasteable MCP configs, SDK snippets, Ollama setup, and lifecycle hooks.
+See [docs/platform-integrations.md](docs/platform-integrations.md) for MCP configs, SDK snippets, and local Ollama setup.
 
 ## Repository instructions are part of the plan
 
@@ -256,7 +185,7 @@ CLAUDE.md
 GEMINI.md
 ```
 
-TaskForge also discovers applicable top-level nested instruction files and follows local Markdown references while protecting against path traversal and oversized instruction payloads.
+The V2 context loader reads these root files and explicit local Markdown references with containment and size limits. It lists project skill metadata and loads a selected skill on demand. The orchestration planner also resolves applicable nested instruction files for task paths.
 
 This is important for repositories that encode rules such as:
 
@@ -302,7 +231,7 @@ verification:
 
 ## Git and delivery model
 
-TaskForge keeps execution away from your primary working tree.
+TaskForge's **orchestrated assignments** keep execution away from your primary working tree. V2 local edits operate on the active checkout under `PolicyGate` approval instead.
 
 Writable assignments run in isolated worktrees under:
 
@@ -323,108 +252,43 @@ task integration
      ↓
 run branch
      ↓
-/diff → /apply or /pr
+deliver_work (diff / apply / open_pr) or tf apply / tf pr
 ```
 
 A completed run does not silently merge itself into `main`.
 
-## Interactive workflow
-
-Start the control plane:
-
-```bash
-tf
-```
-
-Typical interaction:
-
-```text
-> analyze the payment retry path and fix duplicate processing
-
-✦ Plan Proposal
-  TASK-01  investigate retry/idempotency boundary
-  TASK-02  implement fix and regression coverage
-  TASK-03  review verification evidence
-
-> yes
-```
-
-While agents work, TaskForge remains the cockpit. You can inspect tasks, stream output, focus an agent, answer interactions, or cancel/reassign work.
-
-When the run is complete:
-
-```text
-/diff
-/pr
-```
-
-For a detailed walkthrough, see [docs/usage.md](docs/usage.md).
-
-## Interactive command reference
-
-The README intentionally lists the complete public slash-command catalog. The repository test suite checks this table against the CLI command menu.
+## Interactive command reference (`tf`)
 
 | Command | Purpose |
 | --- | --- |
-| `/help` | Display the complete command reference |
-| `/health` | Inspect Router, agents, provider quota, and local database health |
-| `/plan` | Inspect the current proposed or active plan |
-| `/blueprint` | Create, inspect, refine, or advance a domain-agnostic Living Plan (`.taskforge/plan.md`) across execution waves (`/blueprint [goal\|next\|refine <text>\|reset]`) |
-| `/council` | Convene a 3-round Multi-Agent Solution Debate Council (`/council [@a @b] <problem>`): independent proposals, dedicated per-solution cross-critiques, proponent refinements, interactive follow-up rounds, and 1-Enter handoff |
-| `/tdd` | Adversarial Multi-Agent TDD loop (`/tdd [@tester -> @implementer] <spec>`): Agent A writes failing tests (Red), Agent B implements until passing (Green) |
-| `/memory` | View or manage durable cross-agent project memory (`.taskforge/memory.md`) shared by all agents (`/memory [add <text>\|remove <#>\|clear]`) |
-| `/compact` | Compact older Direct Mode conversation turns into a dense rolling summary without losing key decisions |
-| `/skills` | List reusable project skills discovered across `.taskforge/skills/`, `.claude/commands/`, and `.agents/skills/` |
-| `/skill` | Run a reusable project skill with any agent (`/skill <name> [@codex\|@agy\|@claude\|@all] [args]`, or directly `/<name> [args]`) |
-| `/bg` | List or inspect asynchronous background jobs started with `& <command>` |
-| `/fix-ci` | Fetch failing GitHub Actions CI logs via `gh` and dispatch a targeted fix |
-| `/review-pr` | Run an independent multi-agent review on a GitHub Pull Request (`/review-pr [#number]`) with 1-Enter comment posting |
-| `/issue` | Fetch a GitHub Issue (`/issue <#number>`) into Orchestrated Planning, `/blueprint`, or `/council` |
-| `/ui` | Start or stop the strictly-local Web Cockpit (`127.0.0.1`) with live SSE updates, visual diff viewer, Living Plan tracker, and Debate Council browser (also `tf ui`) |
-| `/schedule` | Manage recurring scheduled automations (`/schedule [list\|add <interval> <cmd>\|remove <id>\|run <id>]`, also `tf schedule` & `tf daemon`) |
-| `/voice` | Capture and transcribe local voice prompts via `sox` + `whisper` / `TASKFORGE_VOICE_CMD` (`/voice [seconds]`) |
-| `/multirepo` | Coordinate linked sibling repositories (`/multirepo [status\|init <paths...>\|branch <name>]`) |
-| `/runs` | List past execution runs and delivery status |
-| `/inspect` | Inspect run → task → assignment history; accepts an optional run id |
-| `/tasks` | Show task and assignment status; accepts an optional task id |
-| `/status` | Open the full TUI dashboard |
-| `/agents` | Show detected agent harnesses and availability; `/agents reset <id>` forgets a recorded failure (also `tf agents reset <id>`) |
-| `/use` | Switch direct chat target (`/use <claude\|codex\|agy\|all\|auto>`); you can also use `@claude`, `@codex`, `@agy`, `@all`, `@codex -> @agy` (implement→review handoff), `@codex <-> @agy` (2-round debate), `#file` autocomplete, or `!cmd` |
-| `/model` | Show or set per-agent model and reasoning effort (`/model <agent> <model> [effort]`, `/model <agent> effort <level>`, `/model <agent> reset`); saved to `.taskforge/config.yaml` and active immediately |
-| `/checkpoints` | List automatic Direct Mode working-tree checkpoints available for instant `/undo` |
-| `/stream` | Enter live output; accepts an optional task id |
-| `/focus` | Focus one active agent by index, for example `/focus 2` |
-| `/back` | Leave agent Focus Mode |
-| `/raw` | Show persisted raw provider output; accepts an optional agent index |
-| `/pending` | Show interactions waiting for human approval |
-| `/approve` | Approve the current plan or a pending interaction |
-| `/deny` | Deny a pending interaction |
-| `/reject` | Reject the current plan with optional feedback |
-| `/constraint` | Add a constraint to the current plan |
-| `/reassign` | Reassign work to another healthy agent |
-| `/cancel` | Cancel the active run or one active assignment |
-| `/pause` | Pause orchestrator execution |
-| `/unpause` | Continue a paused execution (`/resume` still works; it is not the same as `tf resume`) |
-| `/fix` | Repair what blocked a run (link a missing `.env`, start the database service) and continue it; pressing Enter accepts the suggestion |
-| `/retry` | Continue a failed, cancelled or interrupted run (same as `tf resume`); pressing Enter accepts the suggested retry |
-| `/clear` | Start fresh: earlier runs stop being used as context for new requests |
-| `/cost` | Show token usage and cost telemetry |
-| `/stats` | Show execution and orchestration efficiency metrics |
-| `/diff` | Inspect changes from a completed run; accepts an optional run id |
-| `/undo` | Undo the last Direct Mode edit (instant checkpoint restore) or the last applied orchestrated run with a revert commit |
-| `/answer` | Answer a question an agent is waiting on (`/answer [request-id] <text>`); `/approve` and `/deny` stay for permissions |
-| `/workflow` | Show or set the Git workflow (`trunk`, `github-flow`, `gitflow`, `current-branch`); saved to `.taskforge/config.yaml` with its comments kept |
-| `/apply` | Apply a completed run to its target branch |
-| `/pr` | Create a pull request for a completed run |
-| `/discard` | Keep the integration branch without applying delivery |
-| `/clean` | Clean temporary worktrees and branches |
-| `/exit` | Exit the interactive session |
+| `/help` | Show the V2 command menu |
+| `/plan [goal]` | Enter plan mode; show the saved plan or inspect and plan a goal |
+| `/code [goal]` | Enter code mode; optionally start implementation |
+| `/mode [plan\|code]` | Show or change the session mode |
+| `/sessions` | List saved work sessions |
+| `/new [title]` | Start an independent conversation and plan |
+| `/resume <id>` | Resume a saved session; a unique ID prefix is accepted |
+| `/fork [title]` | Copy this conversation and plan into a new session in the same checkout |
+| `/agents` | Inspect coordinator and worker availability plus 4h load |
+| `/health` | Inspect Coordinator brain, coding agents, Git workspace, and database health |
+| `/dash` | Render the TaskForge Control Plane status dashboard |
+| `/model [model]` | Show or switch the coordinator model where the provider supports it |
+| `/effort <none\|low\|medium\|high>` | Set coordinator reasoning effort where supported |
+| `/cost` | Show reported coordinator/worker usage, prompt-cache hit rate, and USD estimate |
+| `/runs` | List recent multi-agent worktree runs |
+| `/recover` | Inspect saved project context from TaskForge and supported agent histories |
+| `/auto [on\|off]` | Toggle automatic approval; plan mode and hard guards still apply |
+| `/undo` | Revert the latest applied TaskForge run; requires code mode |
+| `/compact` | Semantically compact older coordinator context and save the new snapshot |
+| `/clear` | Reset this session's context, plan, and approval grants |
+| `/exit` | Exit the CLI |
+| `!<cmd>` | Run a command directly in code mode; outside the model's tool approval flow |
 
 Type `/` inside the REPL to open the interactive command menu.
 
 ## Headless usage
 
-The REPL is the primary TaskForge experience, but automation is also supported.
+The standalone commands below operate on orchestration runs. `tf resume run-<id>` recovers a run; `tf --resume <session-id>` opens a V2 conversation. For an embedded agent loop, use the [headless `AgentSession` example](docs/modern-agent-cli.md#embed-the-same-session-runtime).
 
 ```bash
 # Full orchestration pipeline
@@ -451,11 +315,9 @@ tf pr create run-<id> --base main
 # Optional per-project config (shows the file before writing it)
 tf init
 
-# Local Web Cockpit, IDE MCP server, daemon & scheduled automations
+# Local Web Cockpit & IDE MCP server
 tf ui --port 4310
 tf mcp serve
-tf schedule add 6h "@codex audit recent commits for security regressions"
-tf daemon start --ui-port 4310
 
 # Local offline BM25 repository index & insights
 tf index "payment retry"
@@ -483,7 +345,16 @@ and global configuration from:
 ~/.taskforge/config.yaml
 ```
 
-A typical project configuration looks like:
+A coordinator using only authenticated Claude/Codex CLI access can be selected independently from the orchestration router:
+
+```yaml
+coordinator:
+  provider: cli
+```
+
+The V2 coordinator defaults to `auto`, which tries configured OpenAI, Gemini, available Ollama, and eligible CLI clients. An explicit `cli` selection stays on CLI providers even if they fail. `router` configures the existing task planner/staffing layer; it is separate from the conversational coordinator. See [provider capabilities](docs/modern-agent-cli.md#choose-the-coordinator).
+
+A project configuration for the orchestration engine can include:
 
 ```yaml
 router:
@@ -533,13 +404,13 @@ notifications:
 
 ### Optional OpenAI router
 
-TaskForge can use an OpenAI-backed planner/router for richer decomposition and staffing decisions.
+The orchestration engine can use an OpenAI-backed planner/router for decomposition and staffing decisions.
 
 ```bash
 export TASKFORGE_OPENAI_API_KEY="..."
 ```
 
-If a valid key is not available, TaskForge can use its deterministic/static fallback instead of refusing to start.
+The planner can use its deterministic/static fallback when a key is unavailable. The V2 conversation still needs an available coordinator: a configured model endpoint or a supported Claude/Codex CLI session.
 
 Run:
 
@@ -551,7 +422,7 @@ to inspect your local setup.
 
 ### Optional OpenAI-compatible gateway (FreeLLMAPI)
 
-TaskForge can use a local OpenAI-compatible gateway for **planning, intent classification, and agent staffing**, without changing the interactive `tf` experience. This is complementary to TaskForge's task decomposition, parallel scheduling, worktrees, verification, and explicit delivery.
+TaskForge can send OpenAI-compatible requests to a configured gateway. The shared endpoint/key settings below are used by the orchestration router and, when selected, the OpenAI coordinator. Worker CLI configuration remains separate.
 
 After installing and configuring [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi), set its unified API key in your shell:
 
@@ -562,47 +433,35 @@ export TASKFORGE_OPENAI_API_KEY="<your FreeLLMAPI unified API key>"
 Then add this to `.taskforge/config.yaml` or `~/.taskforge/config.yaml`:
 
 ```yaml
+coordinator:
+  provider: openai
+  model: auto
 router:
   provider: openai
   baseUrl: http://localhost:3001/v1
   model: auto
 ```
 
-Launch `tf` as usual. The endpoint is also configurable with `TASKFORGE_OPENAI_BASE_URL` (higher priority than `router.baseUrl`). The gateway must support OpenAI-style `/v1/chat/completions` with JSON-schema structured responses and `/v1/models` for health checks. A model/profile such as `auto` is interpreted by the gateway, not TaskForge.
+The endpoint is also configurable with `TASKFORGE_OPENAI_BASE_URL` (higher priority than `router.baseUrl`). The gateway must support the requested OpenAI-style `/v1/chat/completions` features: tool calls for the V2 coordinator, JSON-schema structured responses for the router, and `/v1/models` for health checks. A model/profile such as `auto` is interpreted by the gateway. To keep conversation requests on Claude/Codex CLI access while configuring an orchestration router, use `coordinator.provider: cli` instead.
 
 **Credential safety:** For non-default endpoints, TaskForge requires an explicitly configured key (`TASKFORGE_OPENAI_API_KEY` or `router.apiKey`). It will **not** forward an unrelated global `OPENAI_API_KEY` automatically. Keep keys outside committed project config whenever possible; use a local or HTTPS endpoint you trust.
 
-**Agent processes are separate:** This integration routes the TaskForge *planner and staff selector*, not the underlying Claude Code/Codex/Antigravity CLIs. To route coding-agent inference through FreeLLMAPI as well, configure each compatible CLI using the [FreeLLMAPI agent setup guide](https://github.com/tashfeenahmed/freellmapi/blob/main/docs/en/clients/01-agent-clients.md), then confirm it works with the TaskForge adapter before using it for writable tasks. Free model tiers and support for tool calls/structured output differ across upstream providers; TaskForge keeps its deterministic fallback if a planning/routing response is invalid.
+**Agent processes are separate:** These settings do not configure the underlying Claude Code/Codex/Antigravity CLIs. Configure each compatible CLI separately if it should use a gateway, then confirm compatibility with its TaskForge adapter. Coordinator provider fallback and the planner's deterministic fallback are separate mechanisms.
 
 ## Architecture
 
-TaskForge is a TypeScript monorepo with explicit control-plane boundaries.
+TaskForge is a TypeScript monorepo. The default CLI wraps a headless session runtime; the multi-agent engine remains a tool-backed execution option.
 
-```text
-CLI / Conversation
-       │
-       ▼
-Planner ──► Router ──► Task Graph
-                    │
-                    ▼
-              Scheduler
-          ┌─────────┼─────────┐
-          ▼         ▼         ▼
-       Agent A   Agent B   Agent C
-          │         │         │
-          └──── worktrees ────┘
-                    │
-                    ▼
-             Completion Gate
-                    │
-                    ▼
-               Verification
-                    │
-                    ▼
-               Integration
-                    │
-                    ▼
-                 Delivery
+```mermaid
+flowchart TD
+  CLI["Agent CLI"] --> Session["AgentSession"]
+  Embedded["Embedded client"] --> Session
+  Session --> Coordinator["Coordinator and tool validation"]
+  Coordinator --> Policy["Mode and approval policy"]
+  Policy --> Local["Local workspace tools"]
+  Policy --> Engine["Planner, scheduler and worktrees"]
+  Engine --> Checks["Verification and delivery"]
+  Session --> Store["Session snapshots"]
 ```
 
 The architectural rule is:
@@ -611,6 +470,7 @@ The architectural rule is:
 
 For deeper implementation notes, see:
 
+- [Modern agent CLI and headless session runtime](docs/modern-agent-cli.md)
 - [Architecture phases 0–5](docs/architecture-phases-0-5.md)
 - [Architecture phases 6–13](docs/architecture-phases-6-13.md)
 - [Architecture phases 14–22](docs/architecture-phases-14-22.md)
@@ -619,12 +479,11 @@ For deeper implementation notes, see:
 
 ## When TaskForge is a good fit
 
-TaskForge covers the full spectrum from quick single-agent turns to multi-agent engineering runs:
+Choose the workflow that matches the work:
 
-- **Quick daily tasks (`auto` / Direct Mode):** ask questions, edit files with `#file` / `#image` context, switch models (`/model`), chain `@codex -> @claude`, or roll back instantly with `/undo`—all inside one terminal with shared `.taskforge/memory.md` and `/skills`.
-- **Architecture & high-stakes decisions:** convene a 3-round `/council` across multiple independent agents before writing code.
-- **Large features & greenfield builds:** plan iteratively in `.taskforge/plan.md` (`/blueprint`) and fan out Wave 2 modules across isolated Git worktrees with collision-free `.taskforge.env` ports.
-- **Strict verification & controlled Git delivery:** enforce tests, linting, typechecking, scope boundaries, bounded evidence-driven recovery, and explicit `/diff` → `/apply` / `/pr` delivery.
+- **Daily inspection, planning, and implementation (`tf`):** use explicit plan/code modes, resumable sessions, local tools, and project skills. Embed the same lifecycle with `AgentSession` when building another client.
+- **Parallel multi-agent features (`dispatch_worktree_tasks` / `tf run` / `tf exec`):** decompose independent modules across isolated Git worktrees with automatic Smart Agent Router assignment.
+- **Verification and controlled delivery:** run deterministic checks, recover bounded failures with evidence, and review diffs before `apply` or `pr`.
 
 ## Current status
 
@@ -634,6 +493,8 @@ It is already dogfooded on real repositories, but users should expect interfaces
 
 Current emphasis:
 
+- a shared terminal/headless agent lifecycle with durable sessions;
+- explicit planning and implementation modes;
 - repository-aware planning;
 - reliable multi-agent execution;
 - live operator visibility;
@@ -643,12 +504,14 @@ Current emphasis:
 
 CI targets Node.js 22 and Node.js 24.
 
+The new foundation does not yet include a visual `AgentSession` application, OS sandboxing, per-edit rollback for V2 local tools, or live steering of an active turn. The existing Web Cockpit and legacy SDK/MCP remain separate surfaces. See [delivered capabilities and follow-up work](docs/modern-agent-cli.md#delivered-foundation-and-follow-up-work).
+
 ## Documentation
 
-- [Direct Mode, Pipelines & Debate Council](docs/direct-mode-and-workflows.md) — `@agent`, `@a -> @b`, `@a <-> @b`, `--edit` + `mix`, `/tdd`, `/council`, `/undo`, `/model`, `/memory`, `/skills`, `&`, `/voice`, GitHub Autopilot
-- [Living Plan & Wave Execution](docs/living-plan-and-waves.md) — `.taskforge/plan.md`, `/blueprint`, greenfield detection, deterministic Wave 2 fan-out, per-worktree `.taskforge.env` ports, Peer Mailbox & file locks
-- [Platform Integrations](docs/platform-integrations.md) — `tf ui` Local Web Cockpit, `tf mcp serve` (Cursor / VS Code / Claude Desktop), `tf daemon` & `tf schedule`, `TaskForgeClient` TypeScript SDK, `@ollama`, lifecycle hooks, `/multirepo`
-- [Usage guide](docs/usage.md) — end-to-end orchestrated workflow from setup to PR delivery
+- [Modern agent CLI](docs/modern-agent-cli.md) — default `tf`, plan/code modes, durable sessions, provider capabilities, skills, and headless `AgentSession`
+- [Platform Integrations](docs/platform-integrations.md) — `tf ui` Local Web Cockpit, `tf mcp serve` (Cursor / VS Code / Claude Desktop), `TaskForgeClient` TypeScript SDK, local Ollama
+- [Standalone orchestration usage guide](docs/usage.md) — standalone CLI orchestration commands from setup to PR delivery
+- [V2 architecture diagnosis & roadmap](docs/architecture-v2-diagnosis.md) — ADRs and phases 1–5 migration onto the V2 kernel
 - [Pilot checklist (validate with real agents)](docs/pilot.md)
 - [Release criteria for 1.0](docs/release-criteria-1.0.md)
 - [Architecture phases 0–5](docs/architecture-phases-0-5.md)

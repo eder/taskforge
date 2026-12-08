@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { PassThrough } from 'node:stream';
 import { SlashMenu, SLASH_COMMANDS } from '../src/slash-menu.js';
+import { V2_SLASH_MENU_ITEMS } from '../src/v2/agentic-shell.js';
 
 describe('SlashMenu (TaskForge v2)', () => {
   it('opens and lists all v2 commands when typing "/"', () => {
@@ -92,9 +93,32 @@ describe('SlashMenu (TaskForge v2)', () => {
     expect(menu.isOpen).toBe(false);
   });
 
-  it('exposes the full TaskForge v2 operational command set', () => {
+  it('exposes the full TaskForge v2 operational command set synchronized with AgenticShell', () => {
+    expect(SLASH_COMMANDS).toEqual(V2_SLASH_MENU_ITEMS);
     const commands = SLASH_COMMANDS.map((item) => item.cmd);
-    for (const expected of ['/help', '/agents', '/health', '/dash', '/model', '/effort', '/cost', '/runs', '/recover', '/auto', '/undo', '/compact', '/clear', '/exit']) {
+    for (const expected of [
+      '/help',
+      '/plan',
+      '/code',
+      '/mode',
+      '/sessions',
+      '/new',
+      '/resume',
+      '/fork',
+      '/agents',
+      '/health',
+      '/dash',
+      '/model',
+      '/effort',
+      '/cost',
+      '/runs',
+      '/recover',
+      '/auto',
+      '/undo',
+      '/compact',
+      '/clear',
+      '/exit',
+    ]) {
       expect(commands).toContain(expected);
     }
   });

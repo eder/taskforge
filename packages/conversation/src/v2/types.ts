@@ -6,6 +6,8 @@
  *    processes, Git state and verification."
  */
 
+export type AgentMode = 'plan' | 'code';
+
 export type ToolRiskLevel = 'read' | 'confirm';
 
 export type ToolApprovalCategory = 'shell' | 'file_write' | 'worktree_run' | 'delivery';
@@ -17,18 +19,22 @@ export interface ToolJsonSchemaProperty {
   items?: ToolJsonSchemaProperty;
   properties?: Record<string, ToolJsonSchemaProperty>;
   required?: string[];
+  additionalProperties?: boolean;
 }
 
 export interface ToolJsonSchema {
   type: 'object';
   properties: Record<string, ToolJsonSchemaProperty>;
   required?: string[];
+  additionalProperties?: boolean;
 }
 
 export interface ToolCall {
   id: string;
   name: string;
   args: Record<string, unknown>;
+  /** A provider returned malformed arguments; preserve the call for a recoverable tool error. */
+  argumentError?: string;
   /** Optional provider-specific opaque token (e.g. Gemini thoughtSignature) preserved across tool round-trips. */
   providerMeta?: Record<string, unknown>;
 }
@@ -63,6 +69,10 @@ export interface ToolDefinition {
   parameters: ToolJsonSchema;
   risk: ToolRiskLevel | ((args: Record<string, unknown>) => ToolRiskLevel);
   approvalCategory?: ToolApprovalCategory;
+  /** Set false for reads that must run alone (for example updates to session metadata). */
+  parallelSafe?: boolean;
+  /** Extra cross-field constraints, checked before policy evaluation and execution. */
+  validateArgs?: (args: Record<string, unknown>) => string | undefined;
   /** Optional human-readable summary shown in the single unified approval prompt. */
   summarizeForApproval?: (args: Record<string, unknown>) => string;
   execute(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<ToolExecutionOutput>;
@@ -77,7 +87,7 @@ export interface PendingApprovalItem {
 
 export interface PendingApprovalRequest {
   items: PendingApprovalItem[];
-  /** Already-approved read calls in the same model turn that ran before pausing. */
+  /** Results from the prefix of the model's tool batch completed before this approval barrier. */
   completedResults: ToolResult[];
 }
 
@@ -151,6 +161,14 @@ export interface CoordinatorSessionUsage {
   peakInputTokens: number;
   lastProviderLabel?: string;
 }
+
+/** Observational events; listener failures never grant permission or stop tool execution. */
+export type CoordinatorEvent =
+  | { type: 'text_delta'; delta: string }
+  | { type: 'tool_start'; call: ToolCall }
+  | { type: 'tool_end'; result: ToolResult }
+  | { type: 'usage'; usage: CoordinatorSessionUsage }
+  | { type: 'approval'; request: PendingApprovalRequest };
 
 export interface CoordinatorModelClient {
   readonly id: string;

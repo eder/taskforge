@@ -1,4 +1,5 @@
 import type {
+  CoordinatorEvent,
   CoordinatorMessage,
   CoordinatorModelClient,
   CoordinatorSessionUsage,
@@ -9,8 +10,10 @@ import type {
   ToolDefinition,
   ToolExecutionContext,
   ToolResult,
+  ToolRiskLevel,
 } from './types.js';
-import type { PolicyGate } from './policy-gate.js';
+import type { PolicyDecision, PolicyGate } from './policy-gate.js';
+import { validateToolArguments } from './tool-validation.js';
 
 export interface CoordinatorAgentOptions {
   modelClient: CoordinatorModelClient;
@@ -31,8 +34,42 @@ export interface CoordinatorAgentOptions {
   /** When true (`tf -y` / `/auto on`), automatically nudges hesitant permission-seeking replies into action. */
   isAutoApprove?: () => boolean;
   maxToolTurns?: number;
+  /** Maximum simultaneously executing adjacent read calls (default 4). */
+  maxParallelReads?: number;
+  /** Stop before further requests/tools when reported token usage reaches this per-user-turn limit. */
+  maxTurnTokens?: number;
   maxHistoryMessages?: number;
+  /** Observational only: errors in listeners are isolated from execution. */
+  onEvent?: (event: CoordinatorEvent) => void;
+  /** Durable boundary: must complete before any proposed side effect or subsequent tool executes. */
+  onCheckpoint?: (
+    history: readonly CoordinatorMessage[],
+    usage: CoordinatorSessionUsage,
+  ) => void | Promise<void>;
 }
+
+interface ActiveTurn {
+  modelTurns: number;
+  toolCallsExecuted: number;
+  tokens: number;
+  autoNudges: number;
+  providerLabel: string;
+}
+
+interface ToolBatch {
+  calls: ToolCall[];
+  nextIndex: number;
+  results: ToolResult[];
+  resultMessage?: Extract<CoordinatorMessage, { role: 'tool' }>;
+  approvedIndices: Set<number>;
+  preamble?: string;
+}
+
+type CallAssessment =
+  | { result: ToolResult }
+  | { tool: ToolDefinition; verdict: PolicyDecision; risk: ToolRiskLevel };
+
+class CheckpointError extends Error {}
 
 const HESITANT_PERMISSION_RE =
   /(?:deseja que eu|quer que eu|posso (?:fazer|iniciar|corrigir|prosseguir|criar|continuar|executar|aplicar|implementar|investigar|verificar|retomar)|como prefere (?:proceder|seguir)|qual o pr[óo]ximo passo|se quiser,?\s*posso|would you like me to|shall i|should i (?:proceed|continue|do|run|fix|implement)|how would you like to proceed)/i;
@@ -172,9 +209,12 @@ export class CoordinatorAgent {
   private readonly toolMap = new Map<string, ToolDefinition>();
   private readonly history: CoordinatorMessage[] = [];
   private readonly maxToolTurns: number;
+  private readonly maxParallelReads: number;
   private readonly maxHistoryMessages: number;
   private pendingApproval?: PendingApprovalRequest;
-  private pendingTurnsSoFar = 0;
+  private pendingBatch?: ToolBatch;
+  private activeTurn?: ActiveTurn;
+  private operationRunning = false;
   private readonly usage: CoordinatorSessionUsage = {
     modelTurns: 0,
     turnsSinceCompact: 0,
@@ -191,6 +231,16 @@ export class CoordinatorAgent {
       this.toolMap.set(tool.name, tool);
     }
     this.maxToolTurns = options.maxToolTurns ?? 35;
+    this.maxParallelReads = options.maxParallelReads ?? 4;
+    for (const [name, limit] of [
+      ['maxToolTurns', this.maxToolTurns],
+      ['maxParallelReads', this.maxParallelReads],
+      ['maxTurnTokens', options.maxTurnTokens],
+    ] as const) {
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) {
+        throw new Error(`${name} must be a positive safe integer.`);
+      }
+    }
     this.maxHistoryMessages = options.maxHistoryMessages ?? 48;
   }
 
@@ -202,10 +252,24 @@ export class CoordinatorAgent {
     return { ...this.usage };
   }
 
+  restoreUsage(usage: CoordinatorSessionUsage): void {
+    for (const key of [
+      'modelTurns', 'turnsSinceCompact', 'inputTokens', 'cachedInputTokens',
+      'outputTokens', 'totalTokens', 'lastInputTokens', 'peakInputTokens',
+    ] as const) {
+      const value = usage[key];
+      this.usage[key] = Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+    }
+    this.usage.lastProviderLabel = typeof usage.lastProviderLabel === 'string'
+      ? usage.lastProviderLabel
+      : undefined;
+  }
+
   restoreHistory(messages: readonly CoordinatorMessage[]): void {
     this.history.length = 0;
     this.pendingApproval = undefined;
-    this.pendingTurnsSoFar = 0;
+    this.pendingBatch = undefined;
+    this.activeTurn = undefined;
     for (const msg of messages) {
       if (msg.role === 'user' || msg.role === 'assistant' || msg.role === 'tool') {
         this.history.push(msg);
@@ -221,7 +285,8 @@ export class CoordinatorAgent {
   clearHistory(): void {
     this.history.length = 0;
     this.pendingApproval = undefined;
-    this.pendingTurnsSoFar = 0;
+    this.pendingBatch = undefined;
+    this.activeTurn = undefined;
     this.usage.modelTurns = 0;
     this.usage.turnsSinceCompact = 0;
     this.usage.inputTokens = 0;
@@ -230,6 +295,7 @@ export class CoordinatorAgent {
     this.usage.totalTokens = 0;
     this.usage.lastInputTokens = 0;
     this.usage.peakInputTokens = 0;
+    this.usage.lastProviderLabel = undefined;
   }
 
   /**
@@ -372,309 +438,399 @@ export class CoordinatorAgent {
    */
   cancelPendingApproval(reason = 'Cancelled by user.'): void {
     if (!this.pendingApproval) return;
-    const results: ToolResult[] = [
-      ...this.pendingApproval.completedResults,
-      ...this.pendingApproval.items.map((item) => ({
-        toolCallId: item.toolCall.id,
-        name: item.toolCall.name,
-        ok: false,
-        output: reason,
-      })),
-    ];
-    this.history.push({ role: 'tool', results });
+    this.finishUnexecutedBatch(reason);
     this.pendingApproval = undefined;
-    this.pendingTurnsSoFar = 0;
+    this.pendingBatch = undefined;
+    this.activeTurn = undefined;
   }
 
   async runUserTurn(userText: string, ctx: ToolExecutionContext): Promise<CoordinatorTurnOutcome> {
-    if (this.pendingApproval) {
-      this.cancelPendingApproval('Superseded by a new user message.');
-    }
-    const autoCompactTokens =
-      this.options.autoCompactInputTokens ?? DEFAULT_AUTO_COMPACT_INPUT_TOKENS;
-    const needsAutoCompact =
-      this.history.length >= this.maxHistoryMessages ||
-      (this.usage.lastInputTokens >= autoCompactTokens && this.history.length > 10);
-    if (needsAutoCompact) {
-      const compactRes = await this.smartCompactHistory(8);
-      if (compactRes.removed > 0) {
-        ctx.onProgress?.(
-          `⚡ Auto-compacted ${compactRes.removed} older message(s) into a concise summary (${compactRes.remaining} kept) to save tokens.`,
-        );
-        this.options.onAutoCompacted?.(compactRes);
+    return this.runOperation(async () => {
+      if (this.pendingApproval) {
+        this.cancelPendingApproval('Superseded by a new user message.');
       }
-    }
+      this.activeTurn = {
+        modelTurns: 0,
+        toolCallsExecuted: 0,
+        tokens: 0,
+        autoNudges: 0,
+        providerLabel: 'Coordinator',
+      };
+      const autoCompactTokens =
+        this.options.autoCompactInputTokens ?? DEFAULT_AUTO_COMPACT_INPUT_TOKENS;
+      const needsAutoCompact =
+        this.history.length >= this.maxHistoryMessages ||
+        (this.usage.lastInputTokens >= autoCompactTokens && this.history.length > 10);
+      if (needsAutoCompact && !ctx.abortSignal?.aborted) {
+        const compactRes = await this.smartCompactHistory(8);
+        if (compactRes.removed > 0) {
+          this.notifyProgress(ctx,
+            `⚡ Auto-compacted ${compactRes.removed} older message(s) into a concise summary (${compactRes.remaining} kept) to save tokens.`,
+          );
+          this.options.onAutoCompacted?.(compactRes);
+        }
+      }
 
-    const dynamicCtx = this.options.buildDynamicContext
-      ? (await this.options.buildDynamicContext()).trim()
-      : '';
-    const enrichedUserText = dynamicCtx ? `${userText}\n\n${dynamicCtx}` : userText;
-    this.history.push({ role: 'user', text: enrichedUserText });
-    this.trimHistoryIfNeeded();
-    return this.continueLoop(ctx, 0);
+      const dynamicCtx = this.options.buildDynamicContext && !ctx.abortSignal?.aborted
+        ? (await this.options.buildDynamicContext()).trim()
+        : '';
+      const enrichedUserText = dynamicCtx ? `${userText}\n\n${dynamicCtx}` : userText;
+      this.history.push({ role: 'user', text: enrichedUserText });
+      this.trimHistoryIfNeeded();
+      await this.checkpoint();
+      return this.continueLoop(ctx);
+    });
   }
 
   async resolveApproval(
     decision: 'allow' | 'allow_session' | 'deny',
     ctx: ToolExecutionContext,
   ): Promise<CoordinatorTurnOutcome> {
-    const pending = this.pendingApproval;
-    if (!pending) {
-      return { kind: 'error', message: 'No pending tool approval to resolve.' };
-    }
-    this.pendingApproval = undefined;
-
-    if (decision === 'deny') {
-      const results: ToolResult[] = [
-        ...pending.completedResults,
-        ...pending.items.map((item) => ({
-          toolCallId: item.toolCall.id,
-          name: item.toolCall.name,
-          ok: false,
-          output: 'User declined this action.',
-        })),
-      ];
-      this.history.push({ role: 'tool', results });
-      const turns = this.pendingTurnsSoFar;
-      this.pendingTurnsSoFar = 0;
-      return this.continueLoop(ctx, turns);
-    }
-
-    if (decision === 'allow_session') {
-      for (const item of pending.items) {
-        if (item.allowSessionOption) {
-          this.options.policyGate.allowCategoryForSession(item.category);
-        }
+    return this.runOperation(async () => {
+      const pending = this.pendingApproval;
+      const batch = this.pendingBatch;
+      if (!pending || !batch || !this.activeTurn) {
+        return { kind: 'error', message: 'No pending tool approval to resolve.' };
       }
-    }
+      this.pendingApproval = undefined;
+      const stop = this.stopReason(ctx, false);
+      if (stop) {
+        this.finishUnexecutedBatch(stop);
+        await this.checkpoint();
+        return this.errorOutcome(stop);
+      }
 
-    const results: ToolResult[] = [...pending.completedResults];
-    let executed = results.length;
-    for (const item of pending.items) {
-      const res = await this.executeSingleTool(item.toolCall, ctx);
-      results.push(res);
-      executed++;
-    }
+      if (decision === 'deny') {
+        this.finishUnexecutedBatch('User declined this action; remaining calls in this batch were not executed.');
+        await this.checkpoint();
+        this.pendingBatch = undefined;
+        return this.continueLoop(ctx);
+      }
 
-    this.history.push({ role: 'tool', results });
-    const turns = this.pendingTurnsSoFar + executed;
-    this.pendingTurnsSoFar = 0;
-    return this.continueLoop(ctx, turns);
+      for (let offset = 0; offset < pending.items.length; offset++) {
+        const index = batch.nextIndex + offset;
+        const assessment = this.assessCall(batch.calls[index]);
+        // A previous approval never overrides a new mode or hard policy denial.
+        if ('result' in assessment || assessment.verdict.decision === 'deny') continue;
+        if (decision === 'allow_session' && assessment.verdict.decision === 'ask' && assessment.verdict.allowSessionOption) {
+          this.options.policyGate.allowCategoryForSession(assessment.verdict.category);
+        }
+        batch.approvedIndices.add(index);
+      }
+
+      // The checkpoint can fail or be interrupted while the human was deciding.
+      // Re-establish a durable proposal before executing anything approved now.
+      await this.checkpoint();
+      const outcome = await this.executeBatch(ctx);
+      return outcome ?? this.continueLoop(ctx);
+    });
   }
 
-  private async continueLoop(
-    ctx: ToolExecutionContext,
-    toolCallsExecuted: number,
+  private async runOperation(
+    operation: () => Promise<CoordinatorTurnOutcome>,
   ): Promise<CoordinatorTurnOutcome> {
-    let executed = toolCallsExecuted;
-    let lastProviderLabel = 'Coordinator';
-    let autoNudges = 0;
-    const maxAutoNudges = 2;
+    if (this.operationRunning) {
+      return { kind: 'error', message: 'A coordinator turn is already running. Wait for it or cancel it before starting another.' };
+    }
+    this.operationRunning = true;
+    let outcome: CoordinatorTurnOutcome;
+    try {
+      outcome = await operation();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.finishUnexecutedBatch(error instanceof CheckpointError
+        ? 'Not executed because the session checkpoint failed.'
+        : `Not executed because the turn stopped: ${message}`);
+      outcome = this.errorOutcome(message);
+    } finally {
+      this.operationRunning = false;
+    }
+    if (outcome.kind !== 'awaiting_approval') {
+      this.pendingApproval = undefined;
+      this.pendingBatch = undefined;
+      this.activeTurn = undefined;
+    }
+    return outcome;
+  }
 
-    for (let step = 0; step < this.maxToolTurns; step++) {
-      if (ctx.abortSignal?.aborted) {
-        return { kind: 'error', message: 'Aborted by user.', providerLabel: lastProviderLabel };
-      }
+  private errorOutcome(message: string): CoordinatorTurnOutcome {
+    return { kind: 'error', message, providerLabel: this.activeTurn?.providerLabel };
+  }
 
+  private stopReason(ctx: ToolExecutionContext, beforeModel: boolean): string | undefined {
+    if (ctx.abortSignal?.aborted) return 'Aborted by user.';
+    const turn = this.activeTurn;
+    if (!turn) return 'No active coordinator turn.';
+    if (this.options.maxTurnTokens !== undefined && turn.tokens >= this.options.maxTurnTokens) {
+      return `Stopped after reaching the per-turn token budget (${turn.tokens}/${this.options.maxTurnTokens} reported tokens).`;
+    }
+    if (beforeModel && turn.modelTurns >= this.maxToolTurns) {
+      return `Stopped after ${this.maxToolTurns} model turns to avoid an infinite loop. Ask me to continue if more work is needed.`;
+    }
+    return undefined;
+  }
+
+  private async continueLoop(ctx: ToolExecutionContext): Promise<CoordinatorTurnOutcome> {
+    const turn = this.activeTurn!;
+    while (true) {
+      const stop = this.stopReason(ctx, true);
+      if (stop) return this.errorOutcome(stop);
       const systemPrompt = await this.options.buildSystemPrompt();
-      let modelResponse;
-      try {
-        modelResponse = await this.options.modelClient.generateTurn({
-          systemPrompt,
-          messages: buildCompressedMessages(this.history),
-          tools: Array.from(this.toolMap.values()),
-          cacheKey: this.options.cacheKey,
-          onTextDelta: ctx.onTextDelta,
-          abortSignal: ctx.abortSignal,
-        });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return { kind: 'error', message, providerLabel: lastProviderLabel };
-      }
+      const stopAfterPrompt = this.stopReason(ctx, true);
+      if (stopAfterPrompt) return this.errorOutcome(stopAfterPrompt);
 
-      lastProviderLabel = modelResponse.providerLabel;
+      turn.modelTurns++;
+      const modelResponse = await this.options.modelClient.generateTurn({
+        systemPrompt,
+        messages: buildCompressedMessages(this.history),
+        tools: Array.from(this.toolMap.values()),
+        cacheKey: this.options.cacheKey,
+        onTextDelta: (delta) => {
+          this.emitEvent({ type: 'text_delta', delta });
+          try { ctx.onTextDelta?.(delta); } catch { /* Rendering is observational. */ }
+        },
+        abortSignal: ctx.abortSignal,
+      });
+
+      turn.providerLabel = modelResponse.providerLabel;
       this.usage.modelTurns++;
       this.usage.turnsSinceCompact++;
-      this.usage.lastProviderLabel = lastProviderLabel;
+      this.usage.lastProviderLabel = modelResponse.providerLabel;
       if (modelResponse.usage) {
-        const turnInput = modelResponse.usage.inputTokens ?? 0;
-        this.usage.inputTokens += turnInput;
-        this.usage.cachedInputTokens += modelResponse.usage.cachedInputTokens ?? 0;
-        this.usage.outputTokens += modelResponse.usage.outputTokens ?? 0;
-        this.usage.totalTokens +=
-          modelResponse.usage.totalTokens ??
-          turnInput + (modelResponse.usage.outputTokens ?? 0);
-        if (turnInput > 0) {
-          this.usage.lastInputTokens = turnInput;
-          if (turnInput > this.usage.peakInputTokens) {
-            this.usage.peakInputTokens = turnInput;
-          }
+        const input = this.validTokenCount(modelResponse.usage.inputTokens);
+        const output = this.validTokenCount(modelResponse.usage.outputTokens);
+        const total = Math.max(input + output, this.validTokenCount(modelResponse.usage.totalTokens));
+        this.usage.inputTokens += input;
+        this.usage.cachedInputTokens += this.validTokenCount(modelResponse.usage.cachedInputTokens);
+        this.usage.outputTokens += output;
+        this.usage.totalTokens += total;
+        turn.tokens += total;
+        if (input > 0) {
+          this.usage.lastInputTokens = input;
+          this.usage.peakInputTokens = Math.max(this.usage.peakInputTokens, input);
         }
       }
+      this.emitEvent({ type: 'usage', usage: this.getSessionUsage() });
 
       if (modelResponse.toolCalls.length === 0) {
         const finalText = modelResponse.text || '(no response)';
         this.history.push({ role: 'assistant', text: finalText });
+        await this.checkpoint();
+        const stopped = this.stopReason(ctx, false);
+        if (stopped) return this.errorOutcome(stopped);
 
-        // In auto-approve mode (`tf -y`), don't bounce back to the user when the model
-        // pauses to ask "Deseja que eu faça isso?" — nudge it to execute autonomously!
         if (
+          this.options.policyGate.getMode() === 'code' &&
           this.options.isAutoApprove?.() &&
-          autoNudges < maxAutoNudges &&
-          step + 1 < this.maxToolTurns &&
+          turn.autoNudges < 2 &&
+          turn.modelTurns < this.maxToolTurns &&
           looksLikeRedundantPermissionQuestion(finalText)
         ) {
-          autoNudges++;
-          ctx.onProgress?.(`⚡ Auto-approve active: continuing autonomously without asking permission (${autoNudges}/${maxAutoNudges})...`);
+          turn.autoNudges++;
+          this.notifyProgress(ctx, `⚡ Auto-approve active: continuing autonomously without asking permission (${turn.autoNudges}/2)...`);
           this.history.push({
             role: 'user',
             text:
               '[AUTO-APPROVE ACTIVE] Do NOT ask for permission ("Deseja que eu faça isso?" / "Como prefere proceder?"). ' +
               'Execute the concrete next step you just proposed right now using your tools, verify it, and only stop when the work is finished or genuinely blocked by missing human-only credentials.',
           });
+          await this.checkpoint();
           continue;
         }
-
         return {
           kind: 'message',
           text: finalText,
-          toolCallsExecuted: executed,
-          providerLabel: lastProviderLabel,
+          toolCallsExecuted: turn.toolCallsExecuted,
+          providerLabel: turn.providerLabel,
         };
       }
 
-      this.history.push({
-        role: 'assistant',
-        text: modelResponse.text,
-        toolCalls: modelResponse.toolCalls,
-      });
+      this.pendingBatch = {
+        calls: modelResponse.toolCalls,
+        nextIndex: 0,
+        results: [],
+        approvedIndices: new Set(),
+        preamble: modelResponse.text || undefined,
+      };
+      this.history.push({ role: 'assistant', text: modelResponse.text, toolCalls: modelResponse.toolCalls });
+      // Persist the complete proposal before reads, workers, shell, or file writes.
+      await this.checkpoint();
+      const outcome = await this.executeBatch(ctx);
+      if (outcome) return outcome;
+    }
+  }
 
-      const indexedResults = new Map<number, ToolResult>();
-      const needsApproval: PendingApprovalItem[] = [];
-      const parallelReadCalls: Array<{ index: number; call: ToolCall }> = [];
-      const sequentialMutatingCalls: Array<{ index: number; call: ToolCall }> = [];
+  private validTokenCount(value: number | undefined): number {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+  }
 
-      for (let i = 0; i < modelResponse.toolCalls.length; i++) {
-        const call = modelResponse.toolCalls[i];
-        const tool = this.toolMap.get(call.name);
-        if (!tool) {
-          indexedResults.set(i, {
-            toolCallId: call.id,
-            name: call.name,
-            ok: false,
-            output: `Unknown tool "${call.name}". Available tools: ${Array.from(this.toolMap.keys()).join(', ')}.`,
-          });
-          continue;
-        }
+  private assessCall(call: ToolCall): CallAssessment {
+    const tool = this.toolMap.get(call.name);
+    if (!tool) {
+      return { result: this.failedResult(call, `Unknown tool "${call.name}". Available tools: ${Array.from(this.toolMap.keys()).join(', ')}.`) };
+    }
+    const argumentError = call.argumentError ?? validateToolArguments(tool, call.args);
+    if (argumentError) return { result: this.failedResult(call, `Invalid arguments for "${call.name}": ${argumentError}`) };
+    try {
+      const verdict = this.options.policyGate.evaluate(tool, call);
+      const risk = typeof tool.risk === 'function' ? tool.risk(call.args) : tool.risk;
+      return { tool, verdict, risk };
+    } catch (error) {
+      return { result: this.failedResult(call, `Tool policy failed: ${error instanceof Error ? error.message : String(error)}`) };
+    }
+  }
 
-        const verdict = this.options.policyGate.evaluate(tool, call);
-        if (verdict.decision === 'deny') {
-          indexedResults.set(i, {
-            toolCallId: call.id,
-            name: call.name,
-            ok: false,
-            output: verdict.reason,
-          });
-          continue;
-        }
+  private failedResult(call: ToolCall, output: string): ToolResult {
+    return { toolCallId: call.id, name: call.name, ok: false, output };
+  }
 
-        if (verdict.decision === 'ask') {
-          needsApproval.push({
-            toolCall: call,
-            category: verdict.category,
-            summary: verdict.summary,
-            allowSessionOption: verdict.allowSessionOption,
-          });
-          continue;
-        }
+  private appendBatchResults(batch: ToolBatch, results: ToolResult[]): void {
+    if (results.length === 0) return;
+    batch.results.push(...results);
+    if (!batch.resultMessage) {
+      batch.resultMessage = { role: 'tool', results: batch.results };
+      this.history.push(batch.resultMessage);
+    }
+  }
 
-        const effectiveRisk = typeof tool.risk === 'function' ? tool.risk(call.args) : tool.risk;
-        if (effectiveRisk === 'read') {
-          parallelReadCalls.push({ index: i, call });
-        } else {
-          sequentialMutatingCalls.push({ index: i, call });
-        }
+  private finishUnexecutedBatch(reason: string): void {
+    const batch = this.pendingBatch;
+    if (!batch) return;
+    const results = batch.calls.slice(batch.nextIndex).map((call) => this.failedResult(call, reason));
+    batch.nextIndex = batch.calls.length;
+    this.appendBatchResults(batch, results);
+    for (const result of results) this.emitEvent({ type: 'tool_end', result });
+  }
+
+  /** Mutations and approval prompts are ordering barriers; only adjacent reads may overlap. */
+  private async executeBatch(ctx: ToolExecutionContext): Promise<CoordinatorTurnOutcome | undefined> {
+    const batch = this.pendingBatch!;
+    while (batch.nextIndex < batch.calls.length) {
+      const stop = this.stopReason(ctx, false);
+      if (stop) {
+        this.finishUnexecutedBatch(stop);
+        await this.checkpoint();
+        return this.errorOutcome(stop);
+      }
+      const index = batch.nextIndex;
+      const call = batch.calls[index];
+      const assessment = this.assessCall(call);
+      if ('result' in assessment || assessment.verdict.decision === 'deny') {
+        const result = 'result' in assessment
+          ? assessment.result
+          : this.failedResult(call, assessment.verdict.decision === 'deny' ? assessment.verdict.reason : 'Not permitted.');
+        batch.nextIndex++;
+        this.appendBatchResults(batch, [result]);
+        this.emitEvent({ type: 'tool_end', result });
+        await this.checkpoint();
+        continue;
       }
 
-      // Execute all approved read-only tools concurrently for 2x-4x faster context gathering!
-      if (parallelReadCalls.length > 0) {
-        const readOutcomes = await Promise.all(
-          parallelReadCalls.map(async ({ index, call }) => ({
-            index,
-            result: await this.executeSingleTool(call, ctx),
-          })),
-        );
-        for (const { index, result } of readOutcomes) {
-          indexedResults.set(index, result);
-          executed++;
+      if (assessment.verdict.decision === 'ask' && !batch.approvedIndices.has(index)) {
+        const items: PendingApprovalItem[] = [];
+        // Group only adjacent calls that need approval; later reads/writes cannot leap this barrier.
+        for (let cursor = index; cursor < batch.calls.length; cursor++) {
+          const candidate = this.assessCall(batch.calls[cursor]);
+          if ('result' in candidate || candidate.verdict.decision !== 'ask') break;
+          items.push({
+            toolCall: batch.calls[cursor],
+            category: candidate.verdict.category,
+            summary: candidate.verdict.summary,
+            allowSessionOption: candidate.verdict.allowSessionOption,
+          });
         }
-      }
-
-      // Keep auto-approved mutating tools sequential to avoid file/git race conditions.
-      for (const { index, call } of sequentialMutatingCalls) {
-        const result = await this.executeSingleTool(call, ctx);
-        indexedResults.set(index, result);
-        executed++;
-      }
-
-      const completedResults = [...indexedResults.entries()]
-        .sort((a, b) => a[0] - b[0])
-        .map(([, res]) => res);
-
-      if (needsApproval.length > 0) {
-        const request: PendingApprovalRequest = {
-          items: needsApproval,
-          completedResults,
-        };
+        const request: PendingApprovalRequest = { items, completedResults: [...batch.results] };
         this.pendingApproval = request;
-        this.pendingTurnsSoFar = executed;
+        await this.checkpoint();
+        const stopped = this.stopReason(ctx, false);
+        if (stopped) {
+          this.pendingApproval = undefined;
+          this.finishUnexecutedBatch(stopped);
+          await this.checkpoint();
+          return this.errorOutcome(stopped);
+        }
+        this.emitEvent({ type: 'approval', request });
         return {
           kind: 'awaiting_approval',
           request,
-          preamble: modelResponse.text || undefined,
-          providerLabel: lastProviderLabel,
+          preamble: batch.preamble,
+          providerLabel: this.activeTurn!.providerLabel,
         };
       }
 
-      this.history.push({ role: 'tool', results: completedResults });
+      const indices = [index];
+      if (assessment.risk === 'read' && assessment.tool.parallelSafe !== false) {
+        for (let cursor = index + 1; cursor < batch.calls.length && indices.length < this.maxParallelReads; cursor++) {
+          const candidate = this.assessCall(batch.calls[cursor]);
+          if ('result' in candidate || candidate.verdict.decision !== 'allow' || candidate.risk !== 'read' || candidate.tool.parallelSafe === false) break;
+          indices.push(cursor);
+        }
+      }
+      const results = await Promise.all(indices.map((cursor) =>
+        this.executeSingleTool(batch.calls[cursor], ctx, batch.approvedIndices.has(cursor)),
+      ));
+      batch.nextIndex += indices.length;
+      this.appendBatchResults(batch, results);
+      // A completed action is durable before the next mutation or model call starts.
+      await this.checkpoint();
     }
-
-    return {
-      kind: 'error',
-      message: `Stopped after ${this.maxToolTurns} consecutive tool turns to avoid an infinite loop. Ask me to continue if more work is needed.`,
-      providerLabel: lastProviderLabel,
-    };
+    this.pendingBatch = undefined;
+    return undefined;
   }
 
-  private async executeSingleTool(call: ToolCall, ctx: ToolExecutionContext): Promise<ToolResult> {
-    const tool = this.toolMap.get(call.name);
-    if (!tool) {
-      return {
-        toolCallId: call.id,
-        name: call.name,
-        ok: false,
-        output: `Unknown tool "${call.name}".`,
-      };
+  private async executeSingleTool(call: ToolCall, ctx: ToolExecutionContext, approved: boolean): Promise<ToolResult> {
+    const stop = this.stopReason(ctx, false);
+    if (stop) {
+      const result = this.failedResult(call, stop);
+      this.emitEvent({ type: 'tool_end', result });
+      return result;
     }
+    this.notifyProgress(ctx, `⚙ ${call.name} ${formatCompactArgs(call.args)}`);
+    this.emitEvent({ type: 'tool_start', call });
+    let result: ToolResult;
+    // Observers may request cancellation or switch mode. Recheck immediately before execute.
+    const stopped = this.stopReason(ctx, false);
+    const assessment = this.assessCall(call);
+    if (stopped) {
+      result = this.failedResult(call, stopped);
+    } else if ('result' in assessment) {
+      result = assessment.result;
+    } else if (assessment.verdict.decision === 'deny') {
+      result = this.failedResult(call, assessment.verdict.reason);
+    } else if (assessment.verdict.decision === 'ask' && !approved) {
+      result = this.failedResult(call, 'Not executed because permission changed before the tool started.');
+    } else {
+      this.activeTurn!.toolCallsExecuted++;
+      try {
+        const output = await assessment.tool.execute(call.args, ctx);
+        result = { toolCallId: call.id, name: call.name, ok: output.ok, output: truncateToolOutput(output.output), data: output.data };
+      } catch (error) {
+        result = this.failedResult(call, `Tool "${call.name}" failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    this.emitEvent({ type: 'tool_end', result });
+    return result;
+  }
 
-    ctx.onProgress?.(`⚙ ${call.name} ${formatCompactArgs(call.args)}`);
+  private emitEvent(event: CoordinatorEvent): void {
     try {
-      const output = await tool.execute(call.args, ctx);
-      return {
-        toolCallId: call.id,
-        name: call.name,
-        ok: output.ok,
-        output: truncateToolOutput(output.output),
-        data: output.data,
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return {
-        toolCallId: call.id,
-        name: call.name,
-        ok: false,
-        output: `Tool "${call.name}" failed: ${msg}`,
-      };
+      // Snapshot event payloads so an observer cannot mutate approved arguments or results.
+      void Promise.resolve(this.options.onEvent?.(structuredClone(event))).catch(() => {});
+    } catch {
+      // Streaming/UI/logging listeners are observers, never an execution or permission gate.
+    }
+  }
+
+  private notifyProgress(ctx: ToolExecutionContext, line: string): void {
+    try { ctx.onProgress?.(line); } catch { /* Rendering is observational. */ }
+  }
+
+  private async checkpoint(): Promise<void> {
+    if (!this.options.onCheckpoint) return;
+    try {
+      await this.options.onCheckpoint(structuredClone(this.history), this.getSessionUsage());
+    } catch (error) {
+      throw new CheckpointError(`Session checkpoint failed; stopped before further execution: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

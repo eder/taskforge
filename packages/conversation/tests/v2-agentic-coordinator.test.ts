@@ -15,6 +15,7 @@ import {
   OllamaCoordinatorClient,
   OpenAICoordinatorClient,
   PolicyGate,
+  SessionStore,
   V2_SLASH_MENU_ITEMS,
   belongsToWorkspace,
   buildV2FooterPanel,
@@ -863,7 +864,8 @@ describe('TaskForge v2 — End-to-End AgenticShell (Non-Git Read-Only Multi-Agen
     // "allow ." with trailing punctuation must approve cleanly!
     const done = plain(await shell.handleInput('allow .'));
     expect(done).toContain('Configuração de verificação salva');
-    expect(fs.existsSync(path.join(dir, '.taskforge', 'v2-session.json'))).toBe(true);
+    const saved = new SessionStore(dir).load(shell.getAgentSession().getSnapshot().id);
+    expect(saved?.messages.some((message) => message.role === 'tool' && message.results.some((result) => result.name === 'write_file' && result.ok))).toBe(true);
     shell.close();
 
     // New shell instance hydrates previous conversation automatically!
@@ -1181,13 +1183,13 @@ describe('TaskForge v2 — End-to-End AgenticShell (Non-Git Read-Only Multi-Agen
     expect(turn3ToolMsgs[1].results[0].output).not.toContain('[compressed older');
     expect(turn3ToolMsgs[2].results[0].output).not.toContain('[compressed older');
 
-    // Persisted v2-session.json must NOT contain the ephemeral [Workspace Context] suffix
-    const saved = JSON.parse(fs.readFileSync(path.join(dir, '.taskforge', 'v2-session.json'), 'utf8')) as {
-      messages: Array<{ role: string; text: string }>;
-    };
+    // Named sessions preserve the bounded model context, including tool-call/result evidence.
+    // Workspace context is refreshed on a resumed user turn, while the plan lives separately.
+    const saved = new SessionStore(dir).load(shell.getAgentSession().getSnapshot().id)!;
     const savedUserTexts = saved.messages.filter((m) => m.role === 'user').map((m) => m.text);
-    expect(savedUserTexts).toContain('leia big1, big2 e big3');
-    expect(savedUserTexts.every((t) => !t.includes('[Workspace Context]'))).toBe(true);
+    expect(savedUserTexts.some((text) => text.startsWith('leia big1, big2 e big3'))).toBe(true);
+    expect(saved.messages.filter((message) => message.role === 'tool')).toHaveLength(3);
+    expect(saved.usage?.totalTokens).toBeGreaterThan(0);
 
     // /cost reports real cached hit % and estimated USD
     const costOut = plain(await shell.handleInput('/cost'));

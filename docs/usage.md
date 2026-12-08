@@ -1,6 +1,8 @@
-# TaskForge Usage Guide
+# TaskForge Orchestration Usage Guide
 
-This guide covers the core TaskForge orchestrated workflow from local setup through pull-request delivery.
+This guide covers the TaskForge multi-agent orchestration engine and standalone CLI commands (`tf setup`, `tf selftest`, `tf run`, `tf exec`, `tf plan`, `tf resume`, `tf apply`, `tf pr`) from local setup through pull-request delivery.
+
+**The default `tf` command opens the V2 agent CLI** (the earlier v1 `InteractiveShell` and `--legacy` flag were retired in Phase 5). Start with the [modern agent CLI guide](modern-agent-cli.md) for interactive plan/code modes, durable conversations, `/sessions`, `/new`, `/resume <id>`, `/fork`, project skills, and the headless `AgentSession` API. Any v1-only interactive slash examples below are retained as historical reference for orchestration concepts; use the V2 coordinator tools or the standalone `tf <subcommand>` equivalents in current builds.
 
 > **Looking for Direct Mode, Debate Councils, Living Plans, or Platform Integrations?**
 > - [Direct Mode, Pipelines & Debate Council](direct-mode-and-workflows.md) — Smart Auto-Dispatch, `@agent`, `@a -> @b`, `@a <-> @b`, `--edit` + `mix`, `/tdd`, `/council`, `/undo`, `/model`, `/memory`, `/skills`, `&` background jobs, `/voice`, and GitHub Autopilot (`/fix-ci`, `/review-pr`, `/issue`).
@@ -737,10 +739,10 @@ An ambiguous fragment is refused with the matching ids rather than guessed.
 
 ### Continuing and starting fresh
 
-TaskForge does not keep a chat transcript; what carries over is the run history. When you open `tf`, it prints `Continuing from run-… (3h ago: <goal>)` for the newest run still within `context.maxAgeHours`, and requests that depend on it get its report automatically (see "Context between runs").
+In standalone orchestration runs, carry-over comes from run history (`tf runs`, `tf resume`, `tf inspect`). In the default V2 CLI (`tf`), conversation snapshots and plans persist across restarts under `.taskforge/sessions/`; see [durable work sessions](modern-agent-cli.md#durable-work-sessions).
 
-- `/clear` starts fresh: earlier runs stop being used as context for new requests, and a plan waiting for approval is discarded. Nothing is deleted: `/runs`, `tf resume`, `tf apply` and `tf inspect` still see every run. A run that is executing is left alone.
-- `tf --new` opens the REPL already cleared.
+- `/clear` resets the active V2 session's conversation context, plan, and approval grants while preserving all historical runs in SQLite (`/runs`, `tf resume`, `tf apply`, `tf inspect`).
+- `tf --new` opens a fresh V2 session without loading the latest saved session.
 
 List runs:
 

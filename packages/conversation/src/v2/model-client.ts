@@ -8,7 +8,7 @@ import {
   resolveOpenAIBaseUrl,
   type TaskForgeConfig,
 } from '@taskforge/shared';
-import { AgentQuotaTracker, type AgentRegistry } from '@taskforge/agents';
+import { AgentQuotaTracker, type AgentAdapter, type AgentRegistry } from '@taskforge/agents';
 import type {
   CoordinatorMessage,
   CoordinatorModelClient,
@@ -235,10 +235,7 @@ export class GeminiCoordinatorClient implements CoordinatorModelClient {
           toolCalls.push({
             id: `call-${randomUUID().slice(0, 8)}`,
             name: part.functionCall.name,
-            args:
-              part.functionCall.args && typeof part.functionCall.args === 'object'
-                ? part.functionCall.args
-                : {},
+            ...safeParseArgs(part.functionCall.args),
             ...(part.thoughtSignature ? { providerMeta: { thoughtSignature: part.thoughtSignature } } : {}),
           });
         }
@@ -311,21 +308,21 @@ function toOpenAITools(tools: readonly ToolDefinition[]): Array<Record<string, u
   }));
 }
 
-function safeParseArgs(raw: unknown): Record<string, unknown> {
+function safeParseArgs(raw: unknown): Pick<ToolCall, 'args' | 'argumentError'> {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    return raw as Record<string, unknown>;
+    return { args: raw as Record<string, unknown> };
   }
   if (typeof raw === 'string' && raw.trim()) {
     try {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
+        return { args: parsed as Record<string, unknown> };
       }
     } catch {
-      return {};
+      return { args: {}, argumentError: 'Tool arguments contain invalid JSON. Send a complete JSON object.' };
     }
   }
-  return {};
+  return { args: {}, argumentError: 'Tool arguments must be a JSON object.' };
 }
 
 interface OpenAIChatPayload {
@@ -548,7 +545,7 @@ export class OpenAICoordinatorClient implements CoordinatorModelClient {
       .map(([, tc]) => ({
         id: tc.id,
         name: tc.name,
-        args: safeParseArgs(tc.args),
+        ...safeParseArgs(tc.args),
       }));
 
     return {
@@ -610,7 +607,7 @@ export class OpenAICoordinatorClient implements CoordinatorModelClient {
         .map((tc) => ({
           id: tc.id || `call-${randomUUID().slice(0, 8)}`,
           name: tc.function!.name!,
-          args: safeParseArgs(tc.function?.arguments),
+          ...safeParseArgs(tc.function?.arguments),
         }));
 
       return {
@@ -747,7 +744,7 @@ export class OllamaCoordinatorClient implements CoordinatorModelClient {
         .map((tc) => ({
           id: `call-${randomUUID().slice(0, 8)}`,
           name: tc.function!.name!,
-          args: safeParseArgs(tc.function?.arguments),
+          ...safeParseArgs(tc.function?.arguments),
         }));
 
       return {
@@ -790,11 +787,30 @@ const CLI_COORDINATOR_SCHEMA: Record<string, unknown> = {
   additionalProperties: false,
 };
 
-const CLI_PREFERENCE = ['claude', 'codex', 'agy', 'ollama'];
+// Only CLI adapters with an implemented structured-query bridge belong here.
+// Antigravity remains an execution worker; Ollama has its own local HTTP client.
+const CLI_PREFERENCE = ['claude', 'codex'];
+
+function assertNotAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new Error('Request aborted.');
+}
+
+function notifyFailover(
+  observer: ((message: string) => void) | undefined,
+  message: string,
+): void {
+  try {
+    // UI/log observers are observational; neither a synchronous throw nor an
+    // asynchronous rejection may stop the next eligible provider from running.
+    void Promise.resolve(observer?.(message)).catch(() => {});
+  } catch {
+    // Preserve model failover when a renderer or listener fails.
+  }
+}
 
 /**
  * Fallback coordinator backed by the user's already-authenticated coding CLI
- * (`claude` / `codex` / `agy`) when no HTTP API key or local Ollama is configured.
+ * (`claude` / `codex`) when selected explicitly or no HTTP model is configured.
  * Uses read-only `structuredQuery` so the CLI only proposes tool calls while
  * TaskForge's deterministic PolicyGate controls every execution.
  */
@@ -806,44 +822,63 @@ export class CliFallbackCoordinatorClient implements CoordinatorModelClient {
       agentRegistry: AgentRegistry;
       repoRoot: string;
       timeoutMs?: number;
+      onFailover?: (message: string) => void;
     },
   ) {}
 
-  private async pickReadyAgent() {
+  private async readyAgents(abortSignal?: AbortSignal): Promise<Array<{
+    agent: AgentAdapter;
+    signedIn: boolean;
+  }>> {
     const quota = AgentQuotaTracker.getInstance();
-    const candidates = this.options.agentRegistry
-      .list()
-      .filter((a) => quota.isAvailable(a.id))
-      .sort((a, b) => {
-        const ia = CLI_PREFERENCE.indexOf(a.id);
-        const ib = CLI_PREFERENCE.indexOf(b.id);
-        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-      });
-
-    // Prefer agents supporting structuredQuery first.
-    for (const agent of candidates) {
-      if (typeof agent.structuredQuery === 'function' && (await agent.detect())) {
-        return agent;
+    const ready: Array<{ agent: AgentAdapter; signedIn: boolean }> = [];
+    for (const id of CLI_PREFERENCE) {
+      assertNotAborted(abortSignal);
+      const agent = this.options.agentRegistry.get(id);
+      if (!agent || typeof agent.structuredQuery !== 'function') continue;
+      try {
+        if (!(await agent.detect())) continue;
+      } catch {
+        // Failure to detect one CLI must not hide another installed CLI.
+        assertNotAborted(abortSignal);
+        continue;
       }
+      assertNotAborted(abortSignal);
+      // Optional/failed auth probes mean unknown, not signed out. Some CLI
+      // versions do not expose a status command; only explicit denial excludes it.
+      let auth: Awaited<ReturnType<NonNullable<AgentAdapter['authStatus']>>> | undefined;
+      try {
+        auth = await agent.authStatus?.();
+      } catch {
+        auth = { state: 'unknown' };
+      }
+      assertNotAborted(abortSignal);
+      if (auth?.state === 'signed_out') continue;
+      if (auth?.state === 'signed_in') quota.clearAuthFailure(agent.id);
+      if (quota.isAvailable(agent.id)) ready.push({ agent, signedIn: auth?.state === 'signed_in' });
     }
-    return undefined;
+    return ready;
   }
 
   async describe() {
-    const agent = await this.pickReadyAgent();
+    const ready = (await this.readyAgents())[0];
+    const agent = ready?.agent;
     return {
       provider: 'CLI fallback',
       model: agent ? `${agent.name} (${agent.id})` : 'none',
       ready: Boolean(agent),
-      detail: agent ? 'authenticated local CLI' : 'no structured CLI detected',
+      detail: ready?.signedIn
+        ? 'authenticated local CLI'
+        : agent ? 'installed local CLI; authentication status unknown' : 'no ready Claude Code or Codex structured CLI',
     };
   }
 
   async generateTurn(request: ModelTurnRequest): Promise<ModelTurnResponse> {
-    const agent = await this.pickReadyAgent();
-    if (!agent || typeof agent.structuredQuery !== 'function') {
+    assertNotAborted(request.abortSignal);
+    const ready = await this.readyAgents(request.abortSignal);
+    if (ready.length === 0) {
       throw new Error(
-        'No coordinator model is available. Set GEMINI_API_KEY (recommended), OPENAI_API_KEY, start Ollama, or authenticate Claude/Codex CLI.',
+        'No ready structured CLI coordinator is available. Install and authenticate Claude Code or Codex CLI; no API key is required.',
       );
     }
 
@@ -867,7 +902,7 @@ export class CliFallbackCoordinatorClient implements CoordinatorModelClient {
     const prompt = [
       request.systemPrompt,
       '',
-      'AVAILABLE TOOLS (EXECUTED BY TASKFORGE HOST WITH FULL READ/WRITE/SHELL ACCESS):',
+      'AVAILABLE TOOLS (PROPOSED TO THE TASKFORGE HOST; SESSION MODE AND POLICY CONTROL EXECUTION):',
       toolCatalog,
       '',
       'CONVERSATION SO FAR:',
@@ -875,40 +910,56 @@ export class CliFallbackCoordinatorClient implements CoordinatorModelClient {
       '',
       'CRITICAL PROTOCOL:',
       '- You are the planning brain outputting a JSON object: { "message": "<reply or empty string if calling tools>", "toolCalls": [{ "name": "<toolName>", "argsJson": "<JSON object string>" }] }.',
-      '- Even if your own CLI sandbox is read-only, the TaskForge host HAS full write and shell execution access and WILL execute any `write_file`, `run_shell`, `deliver_work`, or `dispatch_worktree_tasks` calls you include in `toolCalls`.',
-      '- NEVER refuse a task by saying "read-only environment" or "ambiente de somente leitura" — instead emit the appropriate `write_file` / `run_shell` toolCalls so TaskForge executes them.',
+      '- Your CLI transport is read-only. It may propose host tool calls, but a proposal does not authorize or guarantee execution: the host validates arguments, session mode, and approval policy.',
+      '- Follow the current Agent Session mode in the conversation. In plan mode, inspect the project and use update_plan only; do not propose file writes, mutating shell commands, worktree execution, or delivery.',
+      '- Changes require code mode and the applicable host approval. Respect denied actions and returned tool errors; never try to bypass the host policy through another tool.',
     ].join('\n');
 
-    const result = await agent.structuredQuery({
-      prompt,
-      schema: CLI_COORDINATOR_SCHEMA,
-      cwd: this.options.repoRoot,
-      timeoutMs: this.options.timeoutMs ?? 90_000,
-    });
-
-    const payload = (result.value && typeof result.value === 'object'
-      ? result.value
-      : {}) as { message?: unknown; toolCalls?: unknown };
-
-    const rawCalls = Array.isArray(payload.toolCalls) ? payload.toolCalls : [];
-    const toolCalls: ToolCall[] = [];
-    for (const item of rawCalls) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as { name?: unknown; argsJson?: unknown };
-      if (typeof rec.name !== 'string' || !rec.name.trim()) continue;
-      toolCalls.push({
-        id: `call-${randomUUID().slice(0, 8)}`,
-        name: rec.name.trim(),
-        args: safeParseArgs(rec.argsJson),
-      });
+    const errors: string[] = [];
+    for (let index = 0; index < ready.length; index++) {
+      assertNotAborted(request.abortSignal);
+      const { agent } = ready[index];
+      try {
+        const result = await agent.structuredQuery!({
+          prompt,
+          schema: CLI_COORDINATOR_SCHEMA,
+          cwd: this.options.repoRoot,
+          timeoutMs: this.options.timeoutMs ?? 90_000,
+          abortSignal: request.abortSignal,
+        });
+        assertNotAborted(request.abortSignal);
+        const payload = result.value as { message?: unknown; toolCalls?: unknown } | null;
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+            typeof payload.message !== 'string' || !Array.isArray(payload.toolCalls)) {
+          throw new Error('CLI returned an invalid coordinator response.');
+        }
+        const toolCalls: ToolCall[] = [];
+        for (const item of payload.toolCalls) {
+          const rec = item as { name?: unknown; argsJson?: unknown } | null;
+          if (!rec || typeof rec !== 'object' || typeof rec.name !== 'string' || !rec.name.trim()) {
+            throw new Error('CLI returned an invalid tool call.');
+          }
+          toolCalls.push({
+            id: `call-${randomUUID().slice(0, 8)}`,
+            name: rec.name.trim(),
+            ...safeParseArgs(rec.argsJson),
+          });
+        }
+        return {
+          text: payload.message.trim(),
+          toolCalls,
+          providerLabel: `CLI fallback (${agent.name})`,
+          usage: result.tokens !== undefined ? { totalTokens: result.tokens } : undefined,
+        };
+      } catch (error) {
+        assertNotAborted(request.abortSignal);
+        const message = error instanceof Error ? error.message : String(error);
+        errors.push(`${agent.id}: ${message}`);
+        const next = ready[index + 1]?.agent;
+        if (next) notifyFailover(this.options.onFailover, `CLI coordinator "${agent.id}" failed; trying "${next.id}".`);
+      }
     }
-
-    return {
-      text: typeof payload.message === 'string' ? payload.message.trim() : '',
-      toolCalls,
-      providerLabel: `CLI fallback (${agent.name})`,
-      usage: result.tokens !== undefined ? { totalTokens: result.tokens } : undefined,
-    };
+    throw new Error(`All CLI coordinators failed:\n${errors.map((error) => `  - ${error}`).join('\n')}`);
   }
 }
 
@@ -940,7 +991,7 @@ export class AutoCoordinatorClient implements CoordinatorModelClient {
     this.preferredProvider = config.coordinator?.provider ?? 'auto';
     this.onFailover = onFailover;
 
-    const geminiKey = resolveGeminiApiKey(config);
+    const geminiKey = this.preferredProvider === 'cli' ? undefined : resolveGeminiApiKey(config);
     if (geminiKey) {
       this.gemini = new GeminiCoordinatorClient({
         apiKey: geminiKey,
@@ -952,7 +1003,8 @@ export class AutoCoordinatorClient implements CoordinatorModelClient {
     }
 
     const openAiKey =
-      config.router?.provider === 'ollama' ? undefined : resolveOpenAIApiKey(config);
+      this.preferredProvider === 'cli' || config.router?.provider === 'ollama'
+        ? undefined : resolveOpenAIApiKey(config);
     if (openAiKey) {
       this.openai = new OpenAICoordinatorClient({
         apiKey: openAiKey,
@@ -974,10 +1026,14 @@ export class AutoCoordinatorClient implements CoordinatorModelClient {
       agentRegistry,
       repoRoot,
       timeoutMs: Math.max(timeoutMs, 90_000),
+      onFailover,
     });
   }
 
   private async orderedClients(): Promise<CoordinatorModelClient[]> {
+    // An explicit subscription-CLI selection must not start HTTP requests or
+    // silently spend API credits when the CLI is unavailable or fails.
+    if (this.preferredProvider === 'cli') return [this.cli];
     const list: CoordinatorModelClient[] = [];
     const add = (c?: CoordinatorModelClient) => {
       if (c && !list.includes(c)) list.push(c);
@@ -987,8 +1043,6 @@ export class AutoCoordinatorClient implements CoordinatorModelClient {
     else if (this.preferredProvider === 'gemini') add(this.gemini);
     else if (this.preferredProvider === 'ollama') {
       if (await this.ollama.isAvailable()) add(this.ollama);
-    } else if (this.preferredProvider === 'cli') {
-      add(this.cli);
     }
 
     // Default ADR-1 / ADR-2 failover chain: OpenAI -> Gemini -> Ollama -> CLI
@@ -1018,6 +1072,7 @@ export class AutoCoordinatorClient implements CoordinatorModelClient {
   }
 
   async describe(): Promise<{ provider: string; model: string; ready: boolean; detail?: string }> {
+    if (this.preferredProvider === 'cli') return this.cli.describe();
     const clients = await this.orderedClients();
     for (const client of clients) {
       const info = await client.describe();
@@ -1032,6 +1087,7 @@ export class AutoCoordinatorClient implements CoordinatorModelClient {
   }
 
   async generateTurn(request: ModelTurnRequest): Promise<ModelTurnResponse> {
+    assertNotAborted(request.abortSignal);
     const clients = await this.orderedClients();
     const errors: string[] = [];
 
@@ -1043,11 +1099,12 @@ export class AutoCoordinatorClient implements CoordinatorModelClient {
       try {
         return await client.generateTurn(request);
       } catch (err) {
+        assertNotAborted(request.abortSignal);
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`${client.id}: ${msg}`);
         const next = clients[i + 1];
         if (next) {
-          this.onFailover?.(`⚠ Coordinator "${client.id}" failed (${msg.slice(0, 120)}); failing over to "${next.id}"...`);
+          notifyFailover(this.onFailover, `⚠ Coordinator "${client.id}" failed (${msg.slice(0, 120)}); failing over to "${next.id}"...`);
         }
       }
     }

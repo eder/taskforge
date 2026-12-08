@@ -259,11 +259,16 @@ export function createCli(): Command {
     .description('TaskForge: Agentic coordinator & multi-agent git-worktree engine')
     .version(TASKFORGE_VERSION)
     .option('--new', 'Start a fresh session: earlier runs are not offered as context to new requests', false)
+    .option('--resume <id>', 'Resume a saved work session (list sessions with /sessions)')
+    .option('--plan', 'Start in plan mode: inspect and plan without workspace edits', false)
     .option('-y, --yes', 'Auto-approve mutating tool calls (shell, edits, worktrees, delivery) without prompting', false)
     .option('--auto-approve', 'Alias for --yes: skip interactive approval prompts', false)
-    .action(async (options: { new?: boolean; yes?: boolean; autoApprove?: boolean }) => {
+    .action(async (options: { new?: boolean; resume?: string; plan?: boolean; yes?: boolean; autoApprove?: boolean }) => {
+      if (options.new && options.resume) program.error('--new and --resume cannot be used together.');
       const shell = new AgenticShell({
         freshSession: options.new ?? false,
+        sessionId: options.resume,
+        mode: options.plan ? 'plan' : undefined,
         autoApprove: Boolean(options.yes || options.autoApprove),
       });
       await shell.start();

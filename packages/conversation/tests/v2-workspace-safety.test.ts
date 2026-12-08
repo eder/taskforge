@@ -85,8 +85,7 @@ describe('v2 deterministic workspace safety', () => {
   it('never invokes configured external diff programs during an approved read', async () => {
     const external = path.join(temp, 'external-diff.sh');
     const marker = path.join(temp, 'external-ran');
-    fs.writeFileSync(external, '#!/bin/sh\ntouch "$TF_REVIEW_MARKER"\n', { mode: 0o755 });
-    vi.stubEnv('TF_REVIEW_MARKER', marker);
+    fs.writeFileSync(external, `#!/bin/sh\nprintf ran > '${marker}'\n`, { mode: 0o755 });
     execFileSync('git', ['config', 'diff.external', external], { cwd: repo });
     fs.writeFileSync(path.join(repo, 'file.txt'), 'changed\n');
     const tool = createLocalWorkspaceTools(new GitService(repo)).find(
@@ -116,8 +115,7 @@ describe('v2 deterministic workspace safety', () => {
   it('disables Git callbacks in tools, coordinator context, and the status banner', async () => {
     const callback = path.join(temp, 'git-callback.sh');
     const marker = path.join(temp, 'git-callback-ran');
-    fs.writeFileSync(callback, '#!/bin/sh\ntouch "$TF_REVIEW_MARKER"\ncat\n', { mode: 0o755 });
-    vi.stubEnv('TF_REVIEW_MARKER', marker);
+    fs.writeFileSync(callback, `#!/bin/sh\nprintf ran > '${marker}'\ncat\n`, { mode: 0o755 });
     execFileSync('git', ['config', 'core.fsmonitor', callback], { cwd: repo });
     execFileSync('git', ['config', 'filter.review.clean', callback], { cwd: repo });
     fs.writeFileSync(path.join(repo, '.gitattributes'), '*.txt filter=review\n');
