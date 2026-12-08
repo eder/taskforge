@@ -1,4 +1,5 @@
 import { Task, TaskGraph } from '@taskforge/core';
+import { TaskRepository } from '@taskforge/persistence';
 
 /**
  * Task rows are keyed by task id alone, but planners number tasks TASK-01,
@@ -83,4 +84,21 @@ export function applyTaskIdRemap(graph: TaskGraph, mapping: Map<string, string>)
   });
   const metadata = graph.metadata ? remapValue(graph.metadata, mapping, pattern) : undefined;
   return new TaskGraph(tasks, metadata);
+}
+
+/** Reserve ids before any asynchronous negotiation can persist parent task rows. */
+export function reserveTaskGraphIds(
+  graph: TaskGraph,
+  taskRepo: TaskRepository,
+  runId: string,
+): { graph: TaskGraph; mapping?: Map<string, string> } {
+  return taskRepo.transaction(() => {
+    const mapping = planTaskIdRemap(graph, {
+      isTaken: (id) => taskRepo.idExists(id),
+      maxNumericId: () => taskRepo.maxNumericTaskId(),
+    }, runId);
+    const reservedGraph = mapping ? applyTaskIdRemap(graph, mapping) : graph;
+    taskRepo.reserveIds(reservedGraph.getAllTasks().map((task) => task.id), runId);
+    return { graph: reservedGraph, mapping };
+  });
 }

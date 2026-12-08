@@ -9,7 +9,7 @@ import {
   getDefaultConfig,
 } from '@taskforge/shared';
 import { type AgentAdapter, AgentRegistry } from '@taskforge/agents';
-import { TaskForgeDatabase, EventRepository, AssignmentRepository } from '@taskforge/persistence';
+import { TaskForgeDatabase, EventRepository, AssignmentRepository, VerificationRepository } from '@taskforge/persistence';
 import { GitService } from '@taskforge/workspace';
 import { TaskGraph, type Task } from '@taskforge/core';
 import type { RoutingProvider } from '@taskforge/router';
@@ -134,7 +134,7 @@ describe.concurrent('dual-review gate', () => {
     });
     const graph = new TaskGraph();
     graph.addTask(authTask());
-    return { db, orchestrator, graph };
+    return { db, orchestrator, graph, config };
   }
 
   const eventTypes = (db: TaskForgeDatabase, runId: string) =>
@@ -164,6 +164,50 @@ describe.concurrent('dual-review gate', () => {
       const files = await sandbox.git.exec(['ls-tree', '-r', '--name-only', result.integrationBranch!], sandbox.root);
       expect(files).toContain('src/auth/login.ts');
       db.close();
+    });
+  });
+
+  it.each(['*', '**', 'src/unrelated/**'])('requires review from the actual protected diff with planned scope %s', async (scope) => {
+    await withGitSandbox(async (sandbox) => {
+      const impl = new ImplementerAgent();
+      const rev = new ReviewerAgent(() => 'Checked the actual change.\nREVIEW_VERDICT: APPROVED');
+      const { db, orchestrator, graph, config } = setup(sandbox, [impl, rev], { keywords: [] });
+      const candidate = graph.getTask('TASK-AUTH')!;
+      candidate.title = 'Add feature';
+      candidate.description = 'Add feature';
+      candidate.contract.objective = 'Implement feature';
+      candidate.contract.allowedScope = [scope];
+      if (scope === 'src/unrelated/**') config.verification.enforceScope = false;
+      try {
+        const result = await orchestrator.run('Implement feature', { preplannedGraph: graph });
+        expect(result.status).toBe('completed');
+        expect(rev.objectives).toHaveLength(1);
+        expect(rev.sawCandidateFile).toBe(true);
+        expect(eventTypes(db, result.runId)).toContain('DUAL_REVIEW_REQUIRED');
+      } finally { db.close(); }
+    });
+  });
+
+  it('executes a protected-directory check for a repository-wide task before integration', async () => {
+    await withGitSandbox(async (sandbox) => {
+      const impl = new ImplementerAgent();
+      const { db, orchestrator, graph, config } = setup(sandbox, [impl], {}, false);
+      const candidate = graph.getTask('TASK-AUTH')!;
+      candidate.contract.allowedScope = ['*'];
+      const command = `node -e "process.exit(7)"`;
+      config.verification.preflight = false;
+      config.verification.maxReworkCycles = 0;
+      config.verification.scopedCommands = [{ scope: 'src/auth/**', commands: [command] }];
+      try {
+        const result = await orchestrator.run('Implement feature', { preplannedGraph: graph });
+        expect(impl.calls).toBeGreaterThan(0);
+        expect(result.status).toBe('failed');
+        expect(result.integrationBranch).toBeUndefined();
+        const evidence = new VerificationRepository(db).getLatestByTask(candidate.id);
+        expect(evidence?.checks).toEqual(expect.arrayContaining([
+          expect.objectContaining({ command, exitCode: 7, success: false }),
+        ]));
+      } finally { db.close(); }
     });
   });
 
