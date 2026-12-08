@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { colors } from './theme.js';
+import { ScheduleClaimStore } from './schedule-claims.js';
 
 export interface ScheduledAutomation {
   id: string;
@@ -164,12 +165,19 @@ export class ScheduleStore {
  * executes due scheduled automations.
  */
 export class LocalDaemonController {
+  // Controllers in the same process may share a repository (SDK + polling +
+  // explicit run). Claim synchronously before awaiting an executor.
+  private static readonly runningJobs = new Set<string>();
   private readonly statePath: string;
+  private readonly claimPrefix: string;
+  private readonly claims: ScheduleClaimStore;
   public readonly schedules: ScheduleStore;
   private timer?: NodeJS.Timeout;
 
   constructor(private readonly repoRoot: string) {
     this.statePath = path.join(repoRoot, DAEMON_FILE);
+    this.claimPrefix = fs.existsSync(repoRoot) ? fs.realpathSync(repoRoot) : path.resolve(repoRoot);
+    this.claims = new ScheduleClaimStore(this.claimPrefix);
     this.schedules = new ScheduleStore(repoRoot);
   }
 
@@ -233,14 +241,29 @@ export class LocalDaemonController {
     const due = this.schedules.getDueJobs(nowMs);
     const results: Array<{ id: string; status: 'ok' | 'error'; output: string }> = [];
     for (const job of due) {
+      const claim = `${this.claimPrefix}\0${job.id}`;
+      if (LocalDaemonController.runningJobs.has(claim)) continue;
+      // A different poll may have finished this job while we awaited an earlier
+      // job from our original due list. Do not execute that stale entry again.
+      if (!this.schedules.getDueJobs(nowMs).some((current) => current.id === job.id)) continue;
+      const release = this.claims.tryAcquire(job.id);
+      if (!release) continue;
+      LocalDaemonController.runningJobs.add(claim);
+      const startedAt = Date.now();
+      const completedAt = () => nowMs + Math.max(0, Date.now() - startedAt);
       try {
+        // A different process may have completed between our first due check
+        // and the atomic claim. Re-read after acquiring ownership as well.
+        if (!this.schedules.getDueJobs(nowMs).some((current) => current.id === job.id)) continue;
         const output = await executor(job.command);
-        this.schedules.markExecuted(job.id, 'ok', output, nowMs);
+        this.schedules.markExecuted(job.id, 'ok', output, completedAt());
         results.push({ id: job.id, status: 'ok', output });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        this.schedules.markExecuted(job.id, 'error', msg, nowMs);
+        this.schedules.markExecuted(job.id, 'error', msg, completedAt());
         results.push({ id: job.id, status: 'error', output: msg });
+      } finally {
+        try { release(); } finally { LocalDaemonController.runningJobs.delete(claim); }
       }
     }
     return results;
@@ -249,7 +272,10 @@ export class LocalDaemonController {
   public startPolling(executor: (command: string) => Promise<string>, pollMs = 30_000): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      void this.runDueSchedules(executor);
+      void this.runDueSchedules(executor).catch(() => {
+        // A transient schedule-store error must not terminate the daemon.
+        // Claims are released in finally so a later poll can retry.
+      });
     }, pollMs);
     this.timer.unref();
   }
