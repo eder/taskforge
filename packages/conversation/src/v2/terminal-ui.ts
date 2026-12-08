@@ -20,6 +20,9 @@ export interface V2StatusSnapshot {
   apiSeverity: 'ok' | 'warn' | 'high';
   workerSeverity: 'ok' | 'warn' | 'high';
   workerDispatches: number;
+  sessionTitle?: string;
+  mode?: 'plan' | 'code';
+  plan?: { completed: number; total: number; current?: string };
 }
 
 export interface V2InteractiveLoopCallbacks {
@@ -161,6 +164,9 @@ export function buildV2FooterPanel(options: {
     `${colors.brand}✦${colors.reset} ${colors.cyan}${s.branch}${colors.reset}`,
     `${colors.lightGray}${s.model}${colors.reset}${s.effort ? `${colors.dim} (${s.effort})${colors.reset}` : ''}`,
   ];
+  if (s.sessionTitle) parts.unshift(`${colors.lightGray}${s.sessionTitle.slice(0, 30)}${colors.reset}`);
+  if (s.mode) parts.push(`${colors.cyan}${s.mode}${colors.reset}`);
+  if (s.plan?.total) parts.push(`${colors.dim}plan ${s.plan.completed}/${s.plan.total}${colors.reset}`);
   if (s.autoApprove) {
     parts.push(`${colors.yellow}⚡ auto${colors.reset}`);
   }
@@ -234,6 +240,10 @@ export class V2TerminalUI {
   private currentBuffer = '';
   private currentCursor = 0;
   private fileHint?: string;
+  private streamedResponse = '';
+  private completedStreamedResponse = '';
+  private pendingStreamLine = '';
+  private streamInCodeBlock = false;
 
   constructor(
     private readonly inStream: Readable,
@@ -300,12 +310,72 @@ export class V2TerminalUI {
   }
 
   public onTextDelta(delta: string): void {
-    if (!this.busyState || !delta) return;
+    if (!delta) return;
+    // An approval resolved with Enter can start streaming without a typed
+    // prompt having started the spinner first.
+    if (!this.busyState) this.startSpinner('Responding...');
+    if (!this.busyState) return;
+    if (!this.streamedResponse) this.completedStreamedResponse = '';
+    this.streamedResponse += delta;
     this.busyState.streamedChars += delta.length;
     this.busyState.activity = `✦ Streaming response (${this.busyState.streamedChars} chars)...`;
+    if (!this.isInteractive) {
+      this.outStream.write(delta);
+      return;
+    }
+    this.pendingStreamLine += delta;
+    const lines = this.pendingStreamLine.split('\n');
+    this.pendingStreamLine = lines.pop() ?? '';
+    // Commit complete Markdown lines once. The unfinished line remains a live
+    // preview above the footer, so token-sized chunks never create extra rows.
+    const completed = lines.map((line) => this.renderStreamLine(line));
+    this.redrawFooter();
+    if (completed.length) this.viewport.writeUpper(completed.join('\n'));
+  }
+
+  private renderStreamLine(line: string, commit = true): string {
+    const rendered = theme.renderMarkdown(this.streamInCodeBlock ? `\`\`\`\n${line}` : line);
+    const visible = this.streamInCodeBlock ? rendered.split('\n').slice(1).join('\n') : rendered;
+    if (commit && line.trim().startsWith('```')) this.streamInCodeBlock = !this.streamInCodeBlock;
+    return visible;
+  }
+
+  private flushTextStream(): void {
+    if (this.isInteractive && this.pendingStreamLine) {
+      const line = this.pendingStreamLine;
+      this.pendingStreamLine = '';
+      this.redrawFooter();
+      this.viewport.writeUpper(this.renderStreamLine(line));
+    } else if (!this.isInteractive && this.streamedResponse && !this.streamedResponse.endsWith('\n')) {
+      this.outStream.write('\n');
+    }
+  }
+
+  private resetTextStream(): void {
+    this.streamedResponse = '';
+    this.pendingStreamLine = '';
+    this.streamInCodeBlock = false;
+  }
+
+  /** Consume raw final/preamble text before Markdown formatting, avoiding a second copy. */
+  public consumeStreamedResponse(text: string): string {
+    const streamed = this.streamedResponse || this.completedStreamedResponse;
+    this.flushTextStream();
+    this.resetTextStream();
+    this.completedStreamedResponse = '';
+    if (!streamed) return text;
+    if (text.startsWith(streamed)) return text.slice(streamed.length).trimStart();
+    if (text.trim() === streamed.trim()) return '';
+    // A cancellation/error or changed final response must still be visible.
+    return text;
   }
 
   public writeProgress(line: string): void {
+    if (line.trim().startsWith('⚙ ')) {
+      this.flushTextStream();
+      if (this.streamedResponse) this.completedStreamedResponse = this.streamedResponse;
+      this.resetTextStream();
+    }
     this.trackWorkerProgress(line);
     const formatted = formatV2ProgressLine(line);
     if (!formatted) return;
@@ -330,6 +400,9 @@ export class V2TerminalUI {
   }
 
   public startSpinner(initialActivity = 'Thinking...'): void {
+    this.flushTextStream();
+    this.resetTextStream();
+    this.completedStreamedResponse = '';
     this.activeWorkers.clear();
     this.busyState = {
       startedAt: Date.now(),
@@ -349,6 +422,9 @@ export class V2TerminalUI {
   }
 
   public stopSpinner(): void {
+    this.flushTextStream();
+    if (this.streamedResponse) this.completedStreamedResponse = this.streamedResponse;
+    this.resetTextStream();
     this.busyState = undefined;
     this.activeWorkers.clear();
     if (this.spinnerTimer) {
@@ -392,7 +468,16 @@ export class V2TerminalUI {
         : undefined,
       fileHint: this.fileHint,
     });
-    this.viewport.renderInputLine(this.currentBuffer, this.currentCursor, '', panel);
+    const preview: string[] = [];
+    if (this.pendingStreamLine) {
+      const width = Math.max(16, this.viewport.cols - 8);
+      const chars = Array.from(this.pendingStreamLine.replace(/\r/g, '').replace(/\t/g, '  '));
+      const chunks: string[] = [];
+      for (let start = 0; start < chars.length; start += width) chunks.push(chars.slice(start, start + width).join(''));
+      const visible = chunks.slice(-Math.max(1, Math.min(3, this.viewport.rows - panel.length - 7)));
+      preview.push(...visible.map((line) => this.renderStreamLine(line, false)));
+    }
+    this.viewport.renderInputLine(this.currentBuffer, this.currentCursor, '', [...preview, ...panel]);
   }
 
   public async runLoop(callbacks: V2InteractiveLoopCallbacks): Promise<void> {

@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { ToolApprovalCategory, ToolCall, ToolDefinition } from './types.js';
+import type { AgentMode, ToolApprovalCategory, ToolCall, ToolDefinition } from './types.js';
 import { parseReadOnlyCommand } from './read-only-command.js';
 
 export { resolveSafeWorkspacePath } from '@taskforge/shared';
@@ -51,12 +51,24 @@ export function isSafeReadOnlyShellCommand(command: string): boolean {
 export class PolicyGate {
   private readonly sessionAllowedCategories = new Set<ToolApprovalCategory>();
   private autoApproveEnabled: boolean;
+  private mode: AgentMode;
 
   constructor(
     private readonly repoRoot: string,
-    options: { autoApprove?: boolean } = {},
+    options: { autoApprove?: boolean; mode?: AgentMode } = {},
   ) {
     this.autoApproveEnabled = Boolean(options.autoApprove);
+    this.mode = options.mode ?? 'code';
+    this.setMode(this.mode);
+  }
+
+  getMode(): AgentMode {
+    return this.mode;
+  }
+
+  setMode(mode: AgentMode): void {
+    if (mode !== 'plan' && mode !== 'code') throw new Error('Agent mode must be "plan" or "code".');
+    this.mode = mode;
   }
 
   isAutoApproveEnabled(): boolean {
@@ -80,6 +92,14 @@ export class PolicyGate {
   }
 
   evaluate(tool: ToolDefinition, call: ToolCall): PolicyDecision {
+    const effectiveRisk = typeof tool.risk === 'function' ? tool.risk(call.args) : tool.risk;
+    if (this.mode === 'plan' && effectiveRisk !== 'read') {
+      return {
+        decision: 'deny',
+        reason: `Plan mode does not permit ${tool.name} to change the workspace or run mutating commands. Switch to code mode to execute this action.`,
+      };
+    }
+
     // Hard deterministic guard: never run `git init` in a parent folder holding child git repos,
     // even when `--yes` / auto-approve is enabled.
     if (tool.name === 'run_shell') {
@@ -106,7 +126,6 @@ export class PolicyGate {
       }
     }
 
-    const effectiveRisk = typeof tool.risk === 'function' ? tool.risk(call.args) : tool.risk;
     if (effectiveRisk === 'read') {
       return { decision: 'allow' };
     }

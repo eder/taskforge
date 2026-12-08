@@ -13,12 +13,21 @@ export interface ProjectInstructionSet {
   warnings: string[];
 }
 
+export interface ProjectInstructionResolverOptions {
+  /** Optional guarded reader; returning undefined excludes a document. */
+  readFile?: (absolutePath: string) => string | undefined;
+  maxDocuments?: number;
+}
+
 const PRIMARY_FILES = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md'] as const;
 const MAX_FILE_BYTES = 128 * 1024;
 const MAX_TOTAL_BYTES = 512 * 1024;
 
 export class ProjectInstructionResolver {
-  constructor(private repoRoot: string) {}
+  constructor(
+    private repoRoot: string,
+    private options: ProjectInstructionResolverOptions = {},
+  ) {}
 
   resolve(allowedScope: string[] = ['*']): ProjectInstructionSet {
     const documents = new Map<string, ProjectInstructionDocument>();
@@ -28,15 +37,32 @@ export class ProjectInstructionResolver {
     const add = (relativePath: string, kind: ProjectInstructionDocument['kind']): void => {
       const normalized = this.safeRelativePath(relativePath);
       if (!normalized || documents.has(normalized)) return;
+      if (documents.size >= (this.options.maxDocuments ?? Infinity)) {
+        if (!warnings.includes('Project instruction document limit reached.')) {
+          warnings.push('Project instruction document limit reached.');
+        }
+        return;
+      }
       const absolute = path.join(this.repoRoot, normalized);
-      if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) return;
-      const size = fs.statSync(absolute).size;
+      if (!fs.existsSync(absolute)) return;
+      if (!this.options.readFile) {
+        if (!fs.statSync(absolute).isFile()) return;
+        const size = fs.statSync(absolute).size;
+        if (size > MAX_FILE_BYTES || totalBytes + size > MAX_TOTAL_BYTES) {
+          warnings.push(`Skipped oversized project instruction: ${normalized}`);
+          return;
+        }
+      }
+      const content = this.options.readFile
+        ? this.options.readFile(absolute)
+        : fs.readFileSync(absolute, 'utf8');
+      if (content === undefined) return;
+      const size = Buffer.byteLength(content);
       if (size > MAX_FILE_BYTES || totalBytes + size > MAX_TOTAL_BYTES) {
         warnings.push(`Skipped oversized project instruction: ${normalized}`);
         return;
       }
-      const content = fs.readFileSync(absolute, 'utf8');
-      totalBytes += Buffer.byteLength(content);
+      totalBytes += size;
       const scope = path.dirname(normalized) === '.' ? '*' : `${path.dirname(normalized)}/**`;
       documents.set(normalized, { path: normalized, content, scope, kind });
     };
