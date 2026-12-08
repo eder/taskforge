@@ -9,6 +9,7 @@ export * from './stream-viewer.js';
 export * from './dash-stream.js';
 export * from './living-plan.js';
 export * from './project-memory.js';
+export * from './project-skills.js';
 export * from './direct-telemetry.js';
 export * from './specialty-router.js';
 export * from './local-web-cockpit.js';

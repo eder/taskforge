@@ -151,12 +151,26 @@ export class GitService {
     try {
       const excludePathProbe = pattern.replace(/^\//, '').replace(/\/$/, '');
       const probe = pattern.endsWith('/') ? `${excludePathProbe}/probe` : excludePathProbe;
-      const ignored = await this.exec(['check-ignore', '-q', probe]).then(
+      const ignored = await this.exec([
+        '--no-pager',
+        '-c',
+        'core.fsmonitor=false',
+        'check-ignore',
+        '-q',
+        probe,
+      ]).then(
         () => true,
         () => false,
       );
       if (ignored && pattern.endsWith('/')) return;
-      const excludePath = await this.exec(['rev-parse', '--git-path', 'info/exclude']);
+      const excludePath = await this.exec([
+        '--no-pager',
+        '-c',
+        'core.fsmonitor=false',
+        'rev-parse',
+        '--git-path',
+        'info/exclude',
+      ]);
       const file = path.resolve(this.repoRoot, excludePath);
       const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
       if (existing.split('\n').some((line) => line.trim() === pattern)) return;

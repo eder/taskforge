@@ -1050,7 +1050,7 @@ export class AgenticShell {
       const [brain, reports, status] = await Promise.all([
         this.modelClient.describe(),
         AgentDetector.detect(this.agentRegistry.list()),
-        this.inRepo ? this.gitService.getStatus(this.repoRoot).catch(() => undefined) : Promise.resolve(undefined),
+        this.inRepo ? getReadOnlyGitStatus(this.repoRoot).catch(() => undefined) : Promise.resolve(undefined),
       ]);
       const quota = AgentQuotaTracker.getInstance();
       const effort = this.modelClient.getReasoningEffort?.();
@@ -1071,7 +1071,7 @@ export class AgenticShell {
     if (text === '/dash' || text === '/status') {
       const [reports, status] = await Promise.all([
         AgentDetector.detect(this.agentRegistry.list()),
-        this.inRepo ? this.gitService.getStatus(this.repoRoot).catch(() => undefined) : Promise.resolve(undefined),
+        this.inRepo ? getReadOnlyGitStatus(this.repoRoot).catch(() => undefined) : Promise.resolve(undefined),
       ]);
       return TuiDashboard.render({
         repoRoot: this.repoRoot,

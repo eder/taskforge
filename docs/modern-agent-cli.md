@@ -2,7 +2,7 @@
 
 The default `tf` command starts the V2 agent CLI. It uses a headless `AgentSession` runtime for conversation, modes, plans, approvals, cancellation, and persistence. The coordinator can use local tools or delegate work to TaskForge's existing multi-agent worktree engine.
 
-This guide describes the implemented foundation. The earlier Direct Mode, pipelines, councils, and Living Plans remain available through `tf --legacy`; their commands are covered in the [legacy usage guide](usage.md). The existing `TaskForgeClient`, MCP server, and Web Cockpit retain their own interfaces.
+This guide describes the default V2 interactive and headless foundation. Phase 5 retired the legacy v1 `InteractiveShell` (`--legacy`), while standalone orchestration subcommands (`tf run`, `tf exec`, `tf plan`, `tf resume`, `tf apply`, `tf pr`), `TaskForgeClient` (backed by `AgenticShell`), the MCP server (`tf mcp serve`), and the Local Web Cockpit (`tf ui`) remain available.
 
 ## Start in a project
 
@@ -58,7 +58,7 @@ For selections other than `cli`, the preferred provider is tried first and the r
 
 Plan mode blocks workspace mutations even with `tf --yes` or `/auto on`. Its plan updates and session checkpoints still write TaskForge's local metadata. Switching mode cancels a pending approval; it does not authorize the previously proposed action.
 
-The coordinator records its plan with `update_plan`. Steps have stable IDs and `pending`, `in_progress`, `completed`, or `blocked` status. A V2 session plan is independent of the legacy `.taskforge/plan.md` Living Plan and of an orchestrated run's task graph. Plan status is model-maintained progress, not verification evidence.
+The coordinator records its plan with `update_plan`. Steps have stable IDs and `pending`, `in_progress`, `completed`, or `blocked` status. A V2 session plan is independent of any `.taskforge/plan.md` Living Plan artifact and of an orchestrated run's task graph. Plan status is model-maintained progress, not verification evidence.
 
 ### Approvals and the active checkout
 
@@ -116,7 +116,7 @@ Project skill catalogs are discovered from:
 
 Ask the coordinator to “list the project skills” or “load the review skill with arguments `src/payments`.” The `list_project_skills` tool returns bounded metadata, and `load_project_skill` reads a selected skill on demand. Existing `$ARGUMENTS` and `{{args}}` templates are expanded. Loading a skill returns instructions as text; it does not run a script or grant permission to any action.
 
-The legacy `/skills`, `/skill`, and `/<skill-name>` shortcuts remain part of `tf --legacy`. They are not V2 slash commands. Skills provide project context; they do not replace deterministic mode, tool argument, or permission checks.
+Project skills are exposed through these two read-only context tools rather than as V2 slash commands. Skills provide project context; they do not replace deterministic mode, tool argument, or permission checks.
 
 ## Streaming, cancellation, and tool execution
 
@@ -206,9 +206,9 @@ The model proposes actions. The coordinator validates contracts, checks mode/app
 | Delivered here | Follow-up work, not implemented here |
 | --- | --- |
 | Plan/code policy, durable plans, named sessions, resume/fork, bounded context | Immutable event history and richer session navigation |
-| Headless `AgentSession` used by the default CLI | A visual application using that runtime; migration of legacy SDK/MCP surfaces |
+| Headless `AgentSession` used by the default CLI | A visual application using `AgentSession` directly; direct `AgentSession` event binding for MCP/Web Cockpit |
 | OpenAI coordinator streaming and full-response fallback providers | Streaming for all coordinator bridges and active-turn steering |
 | Safe project instruction/skill reads and explicit tool contracts | Broader skill/MCP client discovery and management |
 | Approvals, process cancellation, worktree orchestration | OS sandboxing and per-edit undo for V2 local tools |
 
-Use the [security policy](../SECURITY.md) to understand the current process and repository boundaries. The existing Web Cockpit is still a dashboard, and legacy Direct Mode checkpoints remain available in their original interface.
+Use the [security policy](../SECURITY.md) to understand the current process and repository boundaries. The existing Web Cockpit (`tf ui`) remains a local dashboard.

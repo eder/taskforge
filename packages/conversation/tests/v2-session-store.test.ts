@@ -21,7 +21,7 @@ let store: SessionStore;
 const file = (id: string) => path.join(root, '.taskforge', 'sessions', `${id}.json`);
 
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-v2-sessions-'));
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tf-v2-sessions-')));
   store = new SessionStore(root);
 });
 

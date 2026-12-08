@@ -4,6 +4,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ProcessRunner } from '@taskforge/execution';
+import { AgentRegistry } from '@taskforge/agents';
+import { AgenticShell } from '../src/v2/agentic-shell.js';
 import { prepareReadOnlyGit } from '../src/v2/read-only-git.js';
 
 describe('read-only Git configuration', () => {
@@ -201,5 +203,35 @@ describe('read-only Git configuration', () => {
     await expect(prepareReadOnlyGit(repo)).rejects.toThrow(
       'Cannot safely inspect Git configuration',
     );
+  });
+
+  it('does not trigger fsmonitor during /health or /dash inspections in AgenticShell', async () => {
+    const hook = sentinel('shell-fsmonitor', 'printf "token\\0"');
+    git(repo, 'config', 'core.fsmonitor', hook.command);
+    fs.writeFileSync(path.join(repo, 'file.txt'), 'next\n');
+
+    const shell = new AgenticShell({
+      repoRoot: repo,
+      freshSession: true,
+      agentRegistry: new AgentRegistry(false),
+      modelClient: {
+        id: 'test-model',
+        async describe() {
+          return { provider: 'test', model: 'test', ready: true };
+        },
+        async generateTurn() {
+          return { text: 'ok', toolCalls: [], providerLabel: 'test' };
+        },
+      },
+    });
+    try {
+      const health = await shell.handleInput('/health');
+      const dash = await shell.handleInput('/dash');
+      expect(health).toContain('TaskForge System Health');
+      expect(dash).toContain('TASKFORGE');
+      expect(fs.existsSync(hook.marker)).toBe(false);
+    } finally {
+      shell.close();
+    }
   });
 });

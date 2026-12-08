@@ -1,6 +1,5 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { colors } from './theme.js';
 
 export interface ProjectSkill {
   name: string;
@@ -44,8 +43,8 @@ function firstHeadingOrLine(text: string): string {
 
 /**
  * Discovers reusable Markdown skills/commands across `.taskforge/skills/`,
- * `.claude/commands/`, and `.agents/skills/` so a single skill works with ANY
- * agent (`@codex`, `@agy`, `@claude`, `@all`, or `auto`).
+ * `.claude/commands/`, and `.agents/skills/` for bounded project context and
+ * on-demand `load_project_skill` lookups.
  */
 export function discoverProjectSkills(
   repoRoot: string,
@@ -122,26 +121,4 @@ export function expandSkillPrompt(skill: ProjectSkill, args: string): string {
     expanded = `${expanded}\n\nAdditional user input:\n${trimmedArgs}`;
   }
   return `[Skill: /${skill.name} (${skill.filePath})]\n\n${expanded}`;
-}
-
-export function formatSkillsList(repoRoot: string): string {
-  const skills = discoverProjectSkills(repoRoot);
-  if (skills.length === 0) {
-    return [
-      `${colors.dim}No project skills found.${colors.reset}`,
-      `  ${colors.dim}Create Markdown files in .taskforge/skills/<name>.md (or .claude/commands/ / .agents/skills/) and invoke via /skill <name> [@agent|@all] [args].${colors.reset}`,
-    ].join('\n');
-  }
-  const lines = [
-    `${colors.brand}✦ ${colors.bold}Project Skills${colors.reset} ${colors.dim}(${skills.length} discovered — usable with any agent)${colors.reset}`,
-  ];
-  for (const s of skills) {
-    lines.push(
-      `  • ${colors.cyan}/${s.name}${colors.reset} ${colors.dim}[${s.source}]${colors.reset} — ${s.description}`,
-    );
-  }
-  lines.push(
-    `  ${colors.dim}Run: /skill <name> [@codex|@agy|@claude|@all] [args]   or directly   /<name> [args]${colors.reset}`,
-  );
-  return lines.join('\n');
 }
