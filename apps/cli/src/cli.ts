@@ -262,10 +262,14 @@ export function createCli(): Command {
     .description('TaskForge: Agentic coordinator & multi-agent git-worktree engine')
     .version(TASKFORGE_VERSION)
     .option('--new', 'Start a fresh session: earlier runs are not offered as context to new requests', false)
+    .option('--resume <id>', 'Resume a saved work session (list sessions with /sessions)')
+    .option('--plan', 'Start in plan mode: inspect and plan without workspace edits', false)
     .option('-y, --yes', 'Auto-approve mutating tool calls (shell, edits, worktrees, delivery) without prompting', false)
     .option('--auto-approve', 'Alias for --yes: skip interactive approval prompts', false)
     .option('--legacy', 'Launch the legacy v1 InteractiveShell instead of the default v2 AgenticShell', false)
-    .action(async (options: { new?: boolean; yes?: boolean; autoApprove?: boolean; legacy?: boolean }) => {
+    .action(async (options: { new?: boolean; resume?: string; plan?: boolean; yes?: boolean; autoApprove?: boolean; legacy?: boolean }) => {
+      if (options.new && options.resume) program.error('--new and --resume cannot be used together.');
+      if (options.legacy && (options.resume || options.plan)) program.error('--resume and --plan belong to the default agent CLI; remove --legacy.');
       if (options.legacy) {
         const legacyShell = new InteractiveShell({ freshSession: options.new ?? false });
         await legacyShell.start();
@@ -273,6 +277,8 @@ export function createCli(): Command {
       }
       const shell = new AgenticShell({
         freshSession: options.new ?? false,
+        sessionId: options.resume,
+        mode: options.plan ? 'plan' : undefined,
         autoApprove: Boolean(options.yes || options.autoApprove),
       });
       await shell.start();
