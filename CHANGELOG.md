@@ -57,6 +57,18 @@ All workspace packages are released in lockstep under a single version.
   - Added local Ollama solution arbitration in `@a @b --edit` (`judgeCompetitiveCandidates` comparing candidate diffs after deterministic checks pass, with reasoning and optional `mix` suggestions), `@all` consensus synthesis, and `/council` verdicts.
 
 ### Fixed
+- Preserve staged, unstaged, and untracked user changes during read-only CLI agent execution. Read-only task contracts consistently govern provider flags and Git postprocessing; detected provider mutations fail without destructive cleanup.
+- Treat timeouts and cancellation as unsuccessful even when a provider exits with code zero, and avoid committing incomplete work.
+- Execute automatically approved v2 inspections through a validated argv grammar without a shell; reject mutating Git arguments, command composition, and Git-ref option injection.
+- Disable repository-configured Git callbacks during coordinator inspections and remove keyword-based verification caching that could skip baseline checks without running them.
+- Share filesystem containment validation between v2 and Ollama, rejecting new files under outward or dangling symlinks and aliases of Git metadata.
+- Resolve local workspace dependencies against each candidate worktree, preserving the code being verified while sharing external dependencies.
+- Reserve task identities transactionally across concurrent runs and persist task graphs atomically without replacing another run's task or history. Database migration v2 adds ID reservations without changing existing task IDs or primary keys.
+- Enforce global and per-provider concurrency with atomic reservations and idempotent release; honor explicitly lower v2 concurrency limits.
+- Require sensitive-scope review and scoped checks for broad task scopes and actual changed files.
+- Protect local cockpit actions with origin/host checks, per-session tokens, JSON validation, and bounded request bodies; prevent overlapping scheduled job executions.
+- Apply complete competitive candidate changes and restore checkpoints on failed applications; preserve detached HEAD across delivery operations and honor non-force worktree removal.
+- Validate checkpoint bytes and executable modes, refuse lossy Git conversion before direct edits, and retain recovery refs if restoration fails.
 - **True multi-agent parallelism & independent cross-agent review:**
   - `SemanticPlanner` now treats short follow-up prompts carrying rich `goal.context` (e.g. a preceding Direct Mode analysis) as complex goals and escalates automatically to `agentCaller` (Codex/Claude read-only) whenever a small/local router model fails plan schema validation instead of collapsing to the 2-task serial heuristic.
   - `DeterministicScheduler` now prefers an independent reviewer agent (different from the implementer of prerequisite tasks) for `review` tasks whenever another healthy agent is available.
