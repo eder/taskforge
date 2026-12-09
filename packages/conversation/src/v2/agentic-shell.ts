@@ -144,6 +144,8 @@ export interface AgenticShellOptions {
   onEvent?: (event: AgentSessionEventEnvelope) => void;
   /** Skip interactive approval prompts for mutating tools (`tf --yes` / `tf -y`). Hard safety guards stay active. */
   autoApprove?: boolean;
+  /** Opt-in session-scoped orchestration autonomy set at CLI startup (`tf --workflow`). */
+  workflowAutoApprove?: boolean;
   /** Optional home directory override for deterministic cross-tool session recovery tests. */
   homeDir?: string;
   /** Optional custom thresholds for API and coding-agent session length warnings. */
@@ -269,6 +271,7 @@ export class AgenticShell {
     );
     this.githubWorkflowService = new GitHubWorkflowService(this.db, this.repoRoot);
     this.policyGate = new PolicyGate(this.repoRoot, { autoApprove: options.autoApprove, mode: options.mode });
+    if (options.workflowAutoApprove) this.policyGate.setWorkflowAutoApprove(true);
     this.healthMonitor = new SessionHealthMonitor(options.healthThresholds, {
       onWorkerSample: (sample) => {
         if (!this.options.database) {
