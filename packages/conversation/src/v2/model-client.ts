@@ -688,6 +688,50 @@ interface OllamaChatPayload {
   eval_count?: number;
 }
 
+/** Ollama uses newline-delimited JSON chunks; tool calls are not executed until completion. */
+async function readOllamaNdjson(response: Response, onTextDelta: (delta: string) => void): Promise<OllamaChatPayload> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Ollama streaming response has no readable body.');
+  const decoder = new TextDecoder();
+  let buffer = '', content = '';
+  let usage: Pick<OllamaChatPayload, 'prompt_eval_count' | 'eval_count'> = {};
+  const toolCalls: NonNullable<NonNullable<OllamaChatPayload['message']>['tool_calls']> = [];
+  let totalBytes = 0;
+  const consume = (line: string) => {
+    if (!line.trim()) return;
+    let chunk: OllamaChatPayload;
+    try { chunk = JSON.parse(line) as OllamaChatPayload; }
+    catch { throw new Error('Invalid JSON in Ollama NDJSON response.'); }
+    if (typeof chunk.message?.content === 'string' && chunk.message.content.length) {
+      content += chunk.message.content;
+      onTextDelta(chunk.message.content);
+    }
+    if (chunk.message?.tool_calls) toolCalls.push(...chunk.message.tool_calls);
+    if (chunk.prompt_eval_count !== undefined) usage.prompt_eval_count = chunk.prompt_eval_count;
+    if (chunk.eval_count !== undefined) usage.eval_count = chunk.eval_count;
+  };
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      if (!next.value) continue;
+      totalBytes += next.value.byteLength;
+      if (totalBytes > 4 * 1024 * 1024) throw new Error('Ollama stream exceeded the size limit.');
+      buffer += decoder.decode(next.value, { stream: true });
+      let i = buffer.indexOf('\n');
+      while (i !== -1) {
+        consume(buffer.slice(0, i).trim());
+        buffer = buffer.slice(i + 1);
+        i = buffer.indexOf('\n');
+      }
+      if (buffer.length > 512 * 1024) throw new Error('Ollama NDJSON record exceeded the size limit.');
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) consume(buffer.trim());
+  } finally { reader.releaseLock(); }
+  return { message: { content, tool_calls: toolCalls }, ...usage };
+}
+
 /**
  * Local Ollama coordinator client (`/api/chat` with native tool calling).
  */
@@ -773,7 +817,7 @@ export class OllamaCoordinatorClient implements CoordinatorModelClient {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model: this.options.model,
-          stream: false,
+          stream: Boolean(request.onTextDelta),
           messages,
           ...(request.tools.length > 0 ? { tools: toOpenAITools(request.tools) } : {}),
         }),
@@ -783,7 +827,9 @@ export class OllamaCoordinatorClient implements CoordinatorModelClient {
         const errText = await response.text().catch(() => '');
         throw new Error(`Ollama API HTTP ${response.status}: ${errText.slice(0, 300)}`);
       }
-      const data = (await response.json()) as OllamaChatPayload;
+      const data = request.onTextDelta
+        ? await readOllamaNdjson(response, request.onTextDelta)
+        : (await response.json()) as OllamaChatPayload;
       const toolCalls: ToolCall[] = (data.message?.tool_calls ?? [])
         .filter((tc) => Boolean(tc.function?.name))
         .map((tc) => ({
