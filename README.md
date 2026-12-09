@@ -286,7 +286,7 @@ See [Code Graph and Work Memory](docs/modern-agent-cli.md#native-code-graph-and-
 | `/runs` | List recent multi-agent worktree runs |
 | `/recover` | Inspect saved project context from TaskForge and supported agent histories |
 | `/memory` | View project lessons; in code mode use `/memory add`, `remove`, or `clear` |
-| `/auto [on\|off]` | Toggle automatic approval; plan mode and hard guards still apply |
+| `/auto [on\|off\|workflow]` | Full auto approval on/off or scope-limited workflow autonomy (runs, resume, local apply only); plan mode and hard guards still apply |
 | `/undo` | Undo the latest local write_file or applied worktree run; /undo local and /undo run select explicitly |
 | `/compact` | Semantically compact older coordinator context and save the new snapshot |
 | `/clear` | Reset this session's context, plan, and approval grants |
