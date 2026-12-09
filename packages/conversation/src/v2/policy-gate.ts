@@ -51,6 +51,8 @@ export function isSafeReadOnlyShellCommand(command: string): boolean {
 export class PolicyGate {
   private readonly sessionAllowedCategories = new Set<ToolApprovalCategory>();
   private autoApproveEnabled: boolean;
+  /** Opt-in autonomy for a single active session, not durable or inherited. */
+  private workflowAutoApproveEnabled = false;
   private mode: AgentMode;
 
   constructor(
@@ -77,6 +79,16 @@ export class PolicyGate {
 
   setAutoApprove(enabled: boolean): void {
     this.autoApproveEnabled = enabled;
+    if (enabled) this.workflowAutoApproveEnabled = false;
+  }
+
+  isWorkflowAutoApproveEnabled(): boolean {
+    return this.workflowAutoApproveEnabled;
+  }
+
+  setWorkflowAutoApprove(enabled: boolean): void {
+    this.workflowAutoApproveEnabled = enabled;
+    if (enabled) this.autoApproveEnabled = false;
   }
 
   allowCategoryForSession(category: ToolApprovalCategory): void {
@@ -89,6 +101,7 @@ export class PolicyGate {
 
   resetSessionPermissions(): void {
     this.sessionAllowedCategories.clear();
+    this.workflowAutoApproveEnabled = false;
   }
 
   evaluate(tool: ToolDefinition, call: ToolCall): PolicyDecision {
@@ -129,6 +142,15 @@ export class PolicyGate {
     if (effectiveRisk === 'read') {
       return { decision: 'allow' };
     }
+
+    // Opt-in, session-local workflow autonomy allows predictable orchestration
+    // but never arbitrary shell, file writes, PR publication, commits, discard,
+    // or rollback. Plan mode and Git safety guards have already been checked.
+    if (this.workflowAutoApproveEnabled && (
+      tool.name === 'dispatch_worktree_tasks' ||
+      tool.name === 'resume_worktree_run' ||
+      (tool.name === 'deliver_work' && call.args.action === 'apply')
+    )) return { decision: 'allow' };
 
     const category: ToolApprovalCategory = tool.approvalCategory ?? 'shell';
     if (this.autoApproveEnabled || this.sessionAllowedCategories.has(category)) {

@@ -23,7 +23,7 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
   { cmd: '/cost', desc: 'Show session token usage, prompt-cache hit rate, and estimated USD cost' },
   { cmd: '/runs', desc: 'List recent multi-agent worktree runs' },
   { cmd: '/recover', desc: 'Recover project context from TaskForge, Claude, Codex, and Antigravity' },
-  { cmd: '/auto', desc: 'Toggle auto-approve mode for this session (same as tf -y)' },
+  { cmd: '/auto', desc: 'Toggle auto-approve; /auto workflow for scoped runs and local apply' },
   { cmd: '/memory', desc: 'View or curate durable project lessons & conventions (.taskforge/memory.md)' },
   { cmd: '/undo', desc: 'Undo latest local write_file or applied run; /undo local or /undo run to choose' },
   { cmd: '/compact', desc: 'Semantically compact coordinator history (preserves decisions, cuts tokens)' },

@@ -28,6 +28,53 @@ describe('Agent mode is a deterministic permission boundary', () => {
     expect(policy.evaluate(tool, { id: 'call', name: tool.name, args: {} }).decision).toBe('allow');
   });
 
+  it('scopes workflow autonomy to worktree execution and local apply, never broad mutations', () => {
+    const policy = new PolicyGate('/tmp');
+    const make = (name: string, category: ToolApprovalCategory, args: Record<string, unknown> = {}) => ({
+      ...mutation(category), name, risk: 'confirm' as const,
+      approvalCategory: category,
+      call: { id: name, name, args },
+    });
+    const decisions = [
+      make('dispatch_worktree_tasks', 'worktree_run', { goal: 'Complete current phase' }),
+      make('resume_worktree_run', 'worktree_run', { runId: 'run-1' }),
+      make('deliver_work', 'delivery', { action: 'apply', runId: 'run-1' }),
+    ];
+    expect(decisions.every(({ call, ...tool }) => policy.evaluate(tool, call).decision === 'ask')).toBe(true);
+    policy.setWorkflowAutoApprove(true);
+    expect(policy.isWorkflowAutoApproveEnabled()).toBe(true);
+    for (const { call, ...tool } of decisions) expect(policy.evaluate(tool, call).decision).toBe('allow');
+    for (const [name, category, args] of [
+      ['run_shell', 'shell', { command: 'rm -rf ../data' }],
+      ['write_file', 'file_write', { path: 'notes.md' }],
+      ['deliver_work', 'delivery', { action: 'open_pr' }],
+      ['deliver_work', 'delivery', { action: 'discard' }],
+      ['deliver_work', 'delivery', { action: 'commit' }],
+      ['deliver_work', 'delivery', { action: 'undo' }],
+      ['record_project_memory', 'file_write', { action: 'add' }],
+    ] as Array<[string, ToolApprovalCategory, Record<string, unknown>]>) {
+      const { call, ...tool } = make(name, category, args);
+      expect(policy.evaluate(tool, call).decision).toBe('ask');
+    }
+    policy.setMode('plan');
+    for (const { call, ...tool } of decisions) expect(policy.evaluate(tool, call).decision).toBe('deny');
+    policy.setMode('code');
+    policy.resetSessionPermissions();
+    expect(policy.isWorkflowAutoApproveEnabled()).toBe(false);
+    for (const { call, ...tool } of decisions) expect(policy.evaluate(tool, call).decision).toBe('ask');
+  });
+
+  it('does not silently enable broad --yes when scoped workflow mode is selected', () => {
+    const policy = new PolicyGate('/tmp', { autoApprove: true });
+    policy.setWorkflowAutoApprove(true);
+    expect(policy.isAutoApproveEnabled()).toBe(false);
+    expect(policy.isWorkflowAutoApproveEnabled()).toBe(true);
+    const tool = mutation('shell');
+    expect(policy.evaluate(tool, { id: 's', name: tool.name, args: {} }).decision).toBe('ask');
+    policy.setWorkflowAutoApprove(false);
+    expect(policy.isWorkflowAutoApproveEnabled()).toBe(false);
+  });
+
   it('allows read tools and session-plan metadata while planning', () => {
     const policy = new PolicyGate('/tmp', { mode: 'plan' });
     for (const name of ['read_file', 'update_plan']) {
