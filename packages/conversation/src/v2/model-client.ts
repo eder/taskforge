@@ -183,7 +183,8 @@ async function readGeminiSse(response: Response, onTextDelta: (delta: string) =>
       if (!next.value) continue;
       totalBytes += next.value.byteLength;
       if (totalBytes > 4 * 1024 * 1024) throw new Error('Gemini stream exceeded its response size limit.');
-      buffer += decoder.decode(next.value, { stream: true }).replace(/\r\n/g, '\n');
+      buffer += decoder.decode(next.value, { stream: true });
+      buffer = buffer.replace(/\r\n/g, '\n');
       let split = buffer.indexOf('\n\n');
       while (split >= 0) {
         consume(buffer.slice(0, split));
