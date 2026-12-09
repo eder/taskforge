@@ -155,6 +155,49 @@ interface GeminiResponsePayload {
   };
 }
 
+/** Parse Gemini SSE chunks without executing incomplete function-call arguments. */
+async function readGeminiSse(response: Response, onTextDelta: (delta: string) => void): Promise<GeminiResponsePayload> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Gemini streaming response has no readable body.');
+  const decoder = new TextDecoder();
+  const parts: NonNullable<NonNullable<GeminiResponsePayload['candidates']>[number]['content']>['parts'] = [];
+  let usage: GeminiResponsePayload['usageMetadata'];
+  let buffer = '';
+  let totalBytes = 0;
+  const consume = (event: string) => {
+    const json = event.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).join('\n');
+    if (!json || json === '[DONE]') return;
+    let chunk: GeminiResponsePayload;
+    try { chunk = JSON.parse(json) as GeminiResponsePayload; }
+    catch { throw new Error('Invalid JSON in Gemini streaming response.'); }
+    for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
+      parts.push(part);
+      if (!part.thought && typeof part.text === 'string' && part.text.length) onTextDelta(part.text);
+    }
+    if (chunk.usageMetadata) usage = chunk.usageMetadata;
+  };
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      if (!next.value) continue;
+      totalBytes += next.value.byteLength;
+      if (totalBytes > 4 * 1024 * 1024) throw new Error('Gemini stream exceeded its response size limit.');
+      buffer += decoder.decode(next.value, { stream: true }).replace(/\r\n/g, '\n');
+      let split = buffer.indexOf('\n\n');
+      while (split >= 0) {
+        consume(buffer.slice(0, split));
+        buffer = buffer.slice(split + 2);
+        split = buffer.indexOf('\n\n');
+      }
+      if (buffer.length > 512 * 1024) throw new Error('Gemini SSE event exceeded its size limit.');
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) consume(buffer);
+  } finally { reader.releaseLock(); }
+  return { candidates: [{ content: { parts } }], usageMetadata: usage };
+}
+
 /**
  * Primary v2 Coordinator brain using Google Gemini native function-calling REST API.
  */
@@ -183,7 +226,7 @@ export class GeminiCoordinatorClient implements CoordinatorModelClient {
   }
 
   async generateTurn(request: ModelTurnRequest): Promise<ModelTurnResponse> {
-    const url = `${this.options.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(this.options.model)}:generateContent`;
+    const url = `${this.options.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(this.options.model)}:${request.onTextDelta ? 'streamGenerateContent?alt=sse' : 'generateContent'}`;
     const body: Record<string, unknown> = {
       systemInstruction: {
         parts: [{ text: request.systemPrompt }],
@@ -221,7 +264,9 @@ export class GeminiCoordinatorClient implements CoordinatorModelClient {
         const errText = await response.text().catch(() => '');
         throw new Error(`Gemini API HTTP ${response.status}: ${errText.slice(0, 300)}`);
       }
-      const data = (await response.json()) as GeminiResponsePayload;
+      const data = request.onTextDelta
+        ? await readGeminiSse(response, request.onTextDelta)
+        : (await response.json()) as GeminiResponsePayload;
       const parts = data.candidates?.[0]?.content?.parts ?? [];
       const textChunks: string[] = [];
       const toolCalls: ToolCall[] = [];
