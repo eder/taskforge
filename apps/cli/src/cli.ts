@@ -262,13 +262,17 @@ export function createCli(): Command {
     .option('--plan', 'Start in plan mode: inspect and plan without workspace edits', false)
     .option('-y, --yes', 'Auto-approve mutating tool calls (shell, edits, worktrees, delivery) without prompting', false)
     .option('--auto-approve', 'Alias for --yes: skip interactive approval prompts', false)
-    .action(async (options: { new?: boolean; resume?: string; plan?: boolean; yes?: boolean; autoApprove?: boolean }) => {
+    .option('--workflow', 'Continue approved worktree phases and local apply without repeated prompts; shell and PR actions still ask', false)
+    .action(async (options: { new?: boolean; resume?: string; plan?: boolean; yes?: boolean; autoApprove?: boolean; workflow?: boolean }) => {
       if (options.new && options.resume) program.error('--new and --resume cannot be used together.');
+      if (options.workflow && (options.yes || options.autoApprove)) program.error('--workflow cannot be combined with --yes or --auto-approve.');
+      if (options.workflow && options.plan) program.error('--workflow is for code mode; omit --plan or use --plan without workflow autonomy.');
       const shell = new AgenticShell({
         freshSession: options.new ?? false,
         sessionId: options.resume,
         mode: options.plan ? 'plan' : undefined,
         autoApprove: Boolean(options.yes || options.autoApprove),
+        workflowAutoApprove: Boolean(options.workflow),
       });
       await shell.start();
       process.exit(0);
