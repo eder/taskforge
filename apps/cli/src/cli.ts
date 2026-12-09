@@ -1663,15 +1663,16 @@ export function createCli(): Command {
   // Wave J: Strictly-local Web Cockpit (`tf ui`)
   program
     .command('ui')
-    .description('Launch the strictly-local Web Cockpit (127.0.0.1) with visual diff, Living Plan & Council viewer')
+    .description('Launch the strictly-local V2 Web Cockpit (127.0.0.1) with sessions, plan and diffs')
     .option('-p, --port <port>', 'Port on 127.0.0.1', '4310')
     .option('--no-open', 'Do not auto-open the browser')
     .action(async (opts: { port?: string; open?: boolean }) => {
       const repoRoot = process.cwd();
-      const config = loadConfig();
-      const db = new TaskForgeDatabase(config.execution.databasePath);
+      const client = new TaskForgeClient({ repoRoot });
       const port = parseInt(opts.port ?? '4310', 10) || 4310;
-      const server = new LocalWebCockpitServer({ repoRoot, db, port });
+      const server = new LocalWebCockpitServer({
+        repoRoot, db: client.shell.getDatabase(), session: client.session, port,
+      });
       const { url } = await server.start();
       console.log(`${colors.green}✔${colors.reset} TaskForge Local Cockpit running at ${colors.cyan}${url}${colors.reset} (Ctrl-C to stop)`);
       if (opts.open !== false) server.openInBrowser();
@@ -1679,7 +1680,7 @@ export function createCli(): Command {
       await new Promise<void>((resolve) => {
         const stop = () => {
           void server.stop().finally(() => {
-            db.close();
+            client.close();
             resolve();
           });
         };
@@ -1696,10 +1697,7 @@ export function createCli(): Command {
     .action(async () => {
       const repoRoot = process.cwd();
       const client = new TaskForgeClient({ repoRoot });
-      const mcp = new TaskForgeMcpServer({
-        repoRoot,
-        executeShellCommand: (cmd) => client.run(cmd),
-      });
+      const mcp = new TaskForgeMcpServer({ client });
       await mcp.serveStdio();
       client.close();
     });
