@@ -108,7 +108,7 @@ export class LocalWebCockpitServer {
     if (!active) {
       try { active = this.sessions.latest(); } catch { /* concurrent session owner */ }
     }
-    const toolHistory = (active?.messages ?? []).slice(-60).flatMap((message) =>
+    const toolHistory = (active?.messages ?? []).slice(-60).flatMap((message): Array<{ type: string; name: string; id?: string; ok?: boolean; output?: string }> =>
       message.role === 'assistant' && message.toolCalls
         ? message.toolCalls.map((call) => ({ type: 'tool_call', name: call.name, id: call.id }))
         : message.role === 'tool'
