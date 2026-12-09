@@ -38,21 +38,21 @@ Tests are hermetic: `tests/setup/hermetic.ts` hides installed agent CLIs and API
 ## Repository layout
 
 - `apps/cli` — the `tf` CLI entry point (`bin.ts`, `cli.ts`, `setup.ts`, `selftest.ts`).
-- `packages/conversation` — interactive REPL, Direct Mode & Smart Auto-Dispatch, pipelines, Debate Council (`/council`), Living Plan (`/blueprint`), Project Memory (`/memory`), Skills (`/skills`), GitHub Autopilot, Local Web Cockpit (`tf ui`), MCP Server (`tf mcp serve`), Local Daemon/Scheduler (`tf daemon`, `tf schedule`), TypeScript SDK (`TaskForgeClient`), Voice (`/voice`), and Multi-Repo (`/multirepo`).
+- `packages/conversation` — headless V2 `AgentSession` runtime, `CoordinatorAgent` & `PolicyGate`, interactive V2 agent CLI (`AgenticShell` + `V2TerminalUI`), versioned session store (`.taskforge/sessions/`), local edit checkpoints (`/undo local`), native Code Graph (`code_graph_query`), durable Work Memory (`.taskforge/memory.md`, `/memory`), on-demand project skills (`list_project_skills`, `load_project_skill`), Local Web Cockpit (`tf ui`), MCP Server (`tf mcp serve`), and TypeScript SDK (`TaskForgeClient`).
 - `packages/agents` — coding-agent adapters (`claude`, `codex`, `agy`, `ollama`, and opt-in extended adapters).
-- `packages/workspace` — Git service, isolated worktree manager, per-worktree port allocator (`WorktreePortAllocator`), and offline SQLite BM25 indexer (`RepositoryIndexer`).
+- `packages/workspace` — Git service, isolated worktree manager, per-worktree port allocator (`WorktreePortAllocator`), and offline SQLite BM25 + dependency graph indexer (`RepositoryIndexer`).
 - `packages/collaboration` — multi-agent team execution, hybrid file mix, and `PeerMailbox` + advisory file locks.
-- `packages/*` — control-plane packages (`planner`, `router`, `scheduler`, `negotiation`, `verification`, `integration`, `git-workflow`, `persistence`, `telemetry`, `shared`, `core`, `execution`, `operator`, `plugins`). Each has its own `src/` and `tests/`.
+- `packages/*` — control-plane packages (`planner`, `router`, `scheduler`, `negotiation`, `verification`, `integration`, `git-workflow`, `persistence`, `telemetry`, `shared`, `core`, `execution`, `plugins`). Each has its own `src/` and `tests/`.
 - `tests/` — end-to-end and scenario-matrix suites.
-- `docs/` — user guides (`usage.md`, `direct-mode-and-workflows.md`, `living-plan-and-waves.md`, `platform-integrations.md`) and architecture specifications.
+- `docs/` — V2 user guides (`modern-agent-cli.md`, `usage.md`, `platform-integrations.md`, `pilot.md`, `release-criteria-1.0.md`) and architecture specifications (`architecture-v2-diagnosis.md`, `spec-v2-code-graph-and-work-memory.md`).
 
 ## Pull requests
 
 - Keep PRs focused; one logical change per PR. Always target `main` directly (avoid stacked feature PRs).
 - Add or update tests with the change. Bug fixes should include a regression test.
 - Use [Conventional Commits](https://www.conventionalcommits.org/) in the style already used in the history (`feat(scheduler): ...`, `fix(router): ...`, `test(...)`, `docs(...)`).
-- When adding a public slash command, update the command table in `README.md`; CI verifies the catalog stays documented (`slash-menu.test.ts`).
-- When adding configuration, CLI subcommands, or platform surfaces, update the relevant guide in `docs/` (`docs/usage.md`, `docs/direct-mode-and-workflows.md`, `docs/living-plan-and-waves.md`, `docs/platform-integrations.md`) and `SECURITY.md` if new trust boundaries are introduced.
+- When adding a public slash command, update `SLASH_COMMANDS` in `packages/conversation/src/slash-menu.ts` and the command table in `README.md`.
+- When adding configuration, CLI subcommands, coordinator tools, or platform surfaces, update the relevant guide in `docs/` (`docs/modern-agent-cli.md`, `docs/usage.md`, `docs/platform-integrations.md`) and `SECURITY.md` if new trust boundaries are introduced.
 - Add an entry under **Unreleased** in `CHANGELOG.md` for user-visible changes.
 - Keep CI green on Node.js 22 and 24.
 

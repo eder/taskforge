@@ -1,5 +1,8 @@
 <!-- Generated from the verified DOCX specification. -->
 
+> [!NOTE]
+> **Historical Founding Specification (September 2026).** Preserved as the original product and engineering blueprint. For the current V2 `AgentSession` runtime and CLI documentation, see [`README.md`](README.md) and [`docs/modern-agent-cli.md`](docs/modern-agent-cli.md).
+
 TASKFORGE
 
 # Complete Product & Engineering

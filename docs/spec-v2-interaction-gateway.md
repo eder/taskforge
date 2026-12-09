@@ -1,5 +1,8 @@
 # TaskForge Specification v2 (Spec Revision 1.1): Agent Interaction Gateway & Human-in-the-Loop Architecture
 
+> [!NOTE]
+> **Historical Specification (September 2026 — Worker Interaction Gateway).** The worker `InteractionGateway`, `PermissionEngine`, and `QuestionRouter` continue to govern orchestrated worktree assignments, while the interactive V1 `InteractiveShell` and `OperatorAgent` shown in the diagram below were replaced by the V2 `AgentSession` and `PolicyGate` runtime. See [Modern agent CLI](modern-agent-cli.md).
+
 **Specification Reference:** `taskforge-complete-product-engineering-spec-v2.md`  
 **Date:** September 2026  
 **Status:** Implemented & Verified (included in `v1.0.0-rc.1`; see [release-criteria-1.0.md](release-criteria-1.0.md))

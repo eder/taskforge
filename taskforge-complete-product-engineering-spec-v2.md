@@ -1,5 +1,8 @@
 # TaskForge — Complete Product & Engineering Specification + Roadmap
 
+> [!NOTE]
+> **Historical Founding Specification (v1.1, September 2026).** Preserved as the original engineering blueprint for the multi-agent worktree control plane. For the current V2 `AgentSession` interactive CLI, SDK, MCP, and Local Web Cockpit contracts, see [`README.md`](README.md), [`docs/modern-agent-cli.md`](docs/modern-agent-cli.md), and [`docs/architecture-v2-diagnosis.md`](docs/architecture-v2-diagnosis.md).
+
 **Working name:** TaskForge  
 **Repository / directory:** `taskforge`  
 **Primary CLI:** `tf`  

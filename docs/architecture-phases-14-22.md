@@ -1,5 +1,8 @@
 # TaskForge: Architecture & Verification Guide (Phases 14–22)
 
+> [!NOTE]
+> **Historical Milestone Specification (Phases 14–22).** Core multi-agent adapters, `RunOrchestrator`, plugins, telemetry, performance routing, `TuiDashboard`, and GitHub workflows remain active; references to V1 `InteractiveShell` were superseded by the V2 `AgentSession` runtime. See [Modern agent CLI](modern-agent-cli.md).
+
 **Milestones 3, 4 & 5: Real-Agent E2E, Plugin System, ECC Integration, Telemetry, Performance Engine, Adaptive Routing, TUI Dashboard, GitHub Workflows, and Experimental Remote Worker Stubs**  
 **Release Status:** Included in `v1.0.0-rc.1` (see [release-criteria-1.0.md](release-criteria-1.0.md) for 1.0 release criteria and compatibility guarantees)
 

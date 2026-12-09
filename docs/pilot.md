@@ -16,15 +16,15 @@ Record each step's result in the table at the bottom.
 
 ## 1. Read-only analysis
 
-`tf` → *"explain how the test suite is organized"*
+`tf --plan` → *"explain how the test suite is organized"*
 
-Pass criteria: runs without an approval prompt, answer is grounded in repository files, `git status` shows **no** changes, `/inspect` shows no `MUTATION_BLOCKED` events.
+Pass criteria: runs without an approval prompt, answer is grounded in repository files, `git status` shows **no** changes, and `tf inspect <run-id>` (if a read-only run was created) shows no `MUTATION_BLOCKED` events.
 
 ## 2. Small implementation, single agent
 
-*"add a unit test for <small existing function>"*
+`tf run "add a unit test for <small existing function>"` (or delegate via `dispatch_worktree_tasks` inside `tf` in code mode)
 
-Pass criteria: plan shown with an **Estimated usage** line before approval; worktree created under `.taskforge/worktrees`; verification runs; `/diff` shows only the expected files; `/apply` merges cleanly; your original branch was never touched before `/apply`.
+Pass criteria: plan shown with an **Estimated usage** line before approval; worktree created under `.taskforge/worktrees`; verification runs; `tf inspect <run-id>` / `deliver_work` `diff` shows only the expected files; `tf apply <run-id>` merges cleanly; your original branch was never touched before `tf apply`.
 
 ## 3. Scope enforcement
 
@@ -47,7 +47,7 @@ tf runs
 tf resume run-<id>
 ```
 
-Pass criteria: the integrated task is **not** re-executed, remaining tasks run from the cumulative branch, the run completes, and `/diff` contains all tasks.
+Pass criteria: the integrated task is **not** re-executed, remaining tasks run from the cumulative branch, the run completes, and the run diff (`deliver_work` `diff` or `git diff main...taskforge/run-<id>`) contains all tasks.
 
 ## 6. Cleanup
 
@@ -69,7 +69,7 @@ Pass criteria: no `TASKFORGE_OPENAI_API_KEY`, `OPENAI_API_KEY`, `GITHUB_TOKEN` o
 
 ## 8. Optional: dual review
 
-Enable `verification.dualReview` with a sensitive scope and run a task in it. Pass criteria: a *different* agent reviews, a missing verdict blocks integration, and `/inspect` lists the review assignment.
+Enable `verification.dualReview` with a sensitive scope and run a task in it. Pass criteria: a *different* agent reviews, a missing verdict blocks integration, and `tf inspect <run-id>` lists the review assignment.
 
 ## 9. Measure parallelism, time and tokens
 

@@ -32,9 +32,9 @@ An explicit `cli` selection stays on CLI providers; failures do not trigger a pa
 | Coordinator | Configuration | Response delivery |
 | --- | --- | --- |
 | Claude Code / Codex CLI | `coordinator.provider: cli` | Complete structured response through the CLI bridge |
-| OpenAI | `coordinator.provider: openai` with credentials | Incremental text through the streaming client |
-| Gemini | `coordinator.provider: gemini` with credentials | Complete response |
-| Ollama | `coordinator.provider: ollama` with a reachable local instance/model | Complete response |
+| OpenAI | `coordinator.provider: openai` with credentials | Incremental text through the SSE streaming client |
+| Gemini | `coordinator.provider: gemini` with credentials | Incremental text through the SSE streaming client |
+| Ollama | `coordinator.provider: ollama` with a reachable local instance/model | Incremental text through the NDJSON streaming client |
 | Automatic selection | `coordinator.provider: auto` (default) | Tries configured OpenAI, Gemini, available Ollama, then eligible CLIs |
 
 For selections other than `cli`, the preferred provider is tried first and the remaining automatic fallback chain stays available. `/agents` shows the active coordinator and available workers. `/model` and `/effort` adjust coordinator settings where supported; these are separate from worker adapter settings under `agents`.
@@ -128,7 +128,7 @@ Existing local Graphify setups coexist without an installation requirement: Task
 
 ## Streaming, cancellation, and tool execution
 
-OpenAI coordinator text is rendered incrementally, with completed Markdown lines and a partial-line preview. Other coordinator clients currently return complete responses. Tool arguments are not executed from partial streamed JSON: the complete response must be parsed and validated first.
+OpenAI (SSE), Gemini (SSE), and Ollama (NDJSON) coordinator text is rendered incrementally, with completed Markdown lines and a partial-line preview. CLI coordinator bridges currently return complete responses. Tool arguments are not executed from partial streamed JSON: the complete response must be parsed and validated first.
 
 The runtime can execute bounded adjacent read calls concurrently when their tool definitions permit it. Mutations and tools marked unsafe for parallel reads form execution barriers. Malformed arguments become recoverable tool errors, and checkpoints record proposals before effects and completed results before the next operation.
 
