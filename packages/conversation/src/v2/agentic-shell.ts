@@ -58,6 +58,7 @@ import { createLocalWorkspaceTools } from './tools-local.js';
 import { createCodeGraphTools } from './tools-code-graph.js';
 import { createProjectMemoryTools } from './tools-memory.js';
 import { getReadOnlyGitStatus } from './read-only-git.js';
+import { latestLocalEditCheckpoint, undoLatestLocalEdit } from './local-edit-checkpoints.js';
 import { createReadOnlyMultiAgentTools } from './tools-readonly-agents.js';
 import { createWorktreeAndDeliveryTools } from './tools-worktree.js';
 import {
@@ -170,7 +171,7 @@ const SLASH_HELP_LINES: Array<[string, string]> = [
   ['/recover', 'Recover project context from TaskForge, Claude, Codex, and Antigravity'],
   ['/auto', 'Toggle auto-approve mode for this session (same as tf -y)'],
   ['/memory', 'View or curate durable project lessons & conventions (.taskforge/memory.md)'],
-  ['/undo', 'Safely revert the latest applied TaskForge run'],
+  ['/undo', 'Undo latest local write_file or applied run; /undo local or /undo run to choose'],
   ['/compact', 'Semantically compact coordinator history (preserves decisions, cuts tokens)'],
   ['/clear', 'Reset conversation history and session approvals'],
   ['/exit', 'Quit TaskForge'],
@@ -1236,8 +1237,19 @@ export class AgenticShell {
       }
       return 'Use /memory, /memory add [category] <text>, /memory remove <id>, or /memory clear.';
     }
-    if (text === '/undo') {
-      if (this.policyGate.getMode() === 'plan') return 'Undo changes the workspace. Use /code before undoing an applied run.';
+    if (text === '/undo' || text === '/undo local' || text === '/undo run') {
+      if (this.policyGate.getMode() === 'plan') return 'Undo changes the workspace. Use /code before undoing files or applied runs.';
+      if (text !== '/undo run') {
+        const pending = latestLocalEditCheckpoint(this.repoRoot);
+        if (pending) {
+          const result = undoLatestLocalEdit(this.repoRoot);
+          await this.refreshRepoState();
+          return result
+            ? `  ${colors.green}✔${colors.reset} Reverted local write_file change in ${result.path}.`
+            : 'No local edit to undo.';
+        }
+        if (text === '/undo local') return 'No local write_file checkpoint to undo.';
+      }
       const applied = this.deliveryService.findLatestApplied();
       if (!applied) return `  ${colors.dim}No applied TaskForge run to undo.${colors.reset}`;
       const res = await this.deliveryService.undo(applied.runId);

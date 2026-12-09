@@ -107,7 +107,7 @@ Use `tf --resume <session-id>` to reopen a saved session directly, or `tf --new`
 - **No sandbox.** Agents are the CLIs you already have (`claude`, `codex`, `agy`) running as your user. TaskForge limits what it forwards to them and what it integrates; it does not stop an agent process from reading files your user can read, and writes outside its worktree are not prevented or detected. Use a test repository, or run TaskForge inside a container or VM, especially with code you did not write.
 - **Container mode.** `docker build -t taskforge .` then, from the project to work on, `scripts/tf-container.sh` runs TaskForge and all its parallel agents in one container that cannot see your host `HOME`. Pass provider keys as `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`; sign-ins done with the host CLIs are not available inside. It does not limit network access or protect the mounted repository (see [SECURITY.md](SECURITY.md)). The image includes Claude Code and Codex; add Antigravity in a derived image.
 - **Plan mode is enforced at the tool boundary.** `tf --plan` or `/plan <goal>` allows inspection and session plan updates while blocking workspace edits, mutating shell commands, delegated writes, and delivery. `/code` enables implementation under the approval policy. `--yes` and `/auto on` do not override plan mode.
-- **Orchestrated delivery is explicit.** Orchestrated work happens in isolated Git worktrees and an integration branch. Inspect and deliver it through the V2 coordinator's tools or standalone `tf apply` / `tf pr`. Approved local tools modify your active working tree directly. `/undo` reverses an applied orchestrated run; it does not roll back arbitrary local file edits.
+- **Orchestrated delivery is explicit.** Orchestrated work happens in isolated Git worktrees and an integration branch. Inspect and deliver it through the V2 coordinator's tools or standalone `tf apply` / `tf pr`. Approved local tools modify your active working tree directly. `/undo` restores the latest hash-guarded local `write_file` checkpoint, or reverts an applied worktree run. It refuses to overwrite subsequent user changes; arbitrary shell effects are not covered.
 - **Orchestrated runs have a reported-token budget by default.** The default `economy` profile uses one agent per task and stops starting new tasks after 1,000,000 reported tokens (`standard`: 2,000,000; `thorough`: 4,000,000; `execution.tokenBudget: 0` disables that cap). This is an orchestration limit, not a provider billing limit or a global coordinator spending ceiling.
 - **Saved sessions contain local project data.** `.taskforge/sessions/` holds conversation context, tool arguments/results, and plans. Keep it private. Resume restores context without replaying tools; approval grants are not restored. See the [session guide](docs/modern-agent-cli.md#durable-work-sessions).
 
@@ -115,7 +115,7 @@ Use `tf --resume <session-id>` to reopen a saved session directly, or `tf --new`
 
 - Release candidate (`1.0.0-rc.1`): interfaces and configuration may still evolve before `1.0.0` GA.
 - Tested on macOS and in CI on Linux (Node 22 and 24). Windows is not supported or tested.
-- V2 coordinator text streams incrementally through the OpenAI client. Gemini, Ollama, and CLI bridges currently return complete coordinator responses; worker output has separate streaming support.
+- V2 coordinator text streams incrementally through the OpenAI client. Gemini (SSE) and Ollama (NDJSON) now stream incremental text; CLI bridges still return complete coordinator responses; worker output has separate streaming support.
 - Session snapshots retain bounded current context, including the current tool-call/result history. Compaction can replace older context with a summary; snapshots are not an append-only audit log.
 - `tf doctor` (and the agent list at startup) asks Claude Code (`claude auth status`) and Codex (`codex login status`) whether they are signed in, with no model call, and shows a signed-out agent as not ready with the command to sign in. Antigravity has no status command, so it is reported as installed only, and a quota that has not failed yet cannot be known without a real call: quota is shown from failures TaskForge has already seen.
 - Verification only helps if the project has check commands. `tf setup` / `tf init --check` configure and test them; a change that passed with no checks run is reported as **not verified**.
@@ -287,7 +287,7 @@ See [Code Graph and Work Memory](docs/modern-agent-cli.md#native-code-graph-and-
 | `/recover` | Inspect saved project context from TaskForge and supported agent histories |
 | `/memory` | View project lessons; in code mode use `/memory add`, `remove`, or `clear` |
 | `/auto [on\|off]` | Toggle automatic approval; plan mode and hard guards still apply |
-| `/undo` | Revert the latest applied TaskForge run; requires code mode |
+| `/undo` | Undo the latest local write_file or applied worktree run; /undo local and /undo run select explicitly |
 | `/compact` | Semantically compact older coordinator context and save the new snapshot |
 | `/clear` | Reset this session's context, plan, and approval grants |
 | `/exit` | Exit the CLI |
@@ -513,7 +513,7 @@ Current emphasis:
 
 CI targets Node.js 22 and Node.js 24.
 
-The local Web Cockpit, MCP server and TypeScript SDK now use V2 `AgentSession` data and tools. OS-level sandboxing, per-edit rollback for local V2 writes and live steering of active turns are still outside this release. See [delivered capabilities and follow-up work](docs/modern-agent-cli.md#delivered-foundation-and-follow-up-work).
+The local Web Cockpit, MCP server and TypeScript SDK now use V2 `AgentSession` data and tools. OS-level sandboxing, undo of arbitrary shell effects and live steering of active turns are still outside this release. See [delivered capabilities and follow-up work](docs/modern-agent-cli.md#delivered-foundation-and-follow-up-work).
 
 ## Documentation
 

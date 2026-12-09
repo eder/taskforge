@@ -64,7 +64,7 @@ The coordinator records its plan with `update_plan`. Steps have stable IDs and `
 
 Read tools execute automatically when their arguments meet the registered contract. Mutating tools pause for approval unless automatic approval or an applicable session grant is enabled. The CLI presents the proposed actions; use its allow, session-allow, or deny choices. `tf -y`, `tf --yes`, and `/auto on` enable automatic approval, while hard safety guards remain enforced.
 
-Local edit tools act on the current checkout. For independent writable work, ask the coordinator to use the worktree engine and inspect its run before delivery. V2 `/undo` reverses an applied TaskForge run; it does not undo arbitrary local file edits. Use Git to inspect and manage those changes.
+Local edit tools act on the current checkout. For independent writable work, ask the coordinator to use the worktree engine and inspect its run before delivery. V2 `/undo` first tries a hash-guarded local `write_file` checkpoint and otherwise reverts an applied worktree run. `/undo local` and `/undo run` explicitly select the mechanism. Changes from arbitrary shell commands are not included.
 
 `!<cmd>` is an explicit user-issued shell command in code mode, outside the model's approval flow. Plan mode refuses it. Test commands can execute project code and may need approval even when the goal is verification. A final answer or a completed plan step does not establish that tests ran: inspect tool results and the run's verification evidence.
 
@@ -219,8 +219,8 @@ The model proposes actions. The coordinator validates contracts, checks mode/app
 | --- | --- |
 | Plan/code policy, durable plans, named sessions, resume/fork, bounded context | Immutable event history and richer session navigation |
 | Headless `AgentSession` used by CLI, SDK, MCP and local Web Cockpit | Richer interactive session navigation and live steering |
-| OpenAI coordinator streaming and full-response fallback providers | Streaming for all coordinator bridges and active-turn steering |
+| OpenAI/Gemini SSE and Ollama NDJSON incremental coordinator streaming; CLI fallback remains complete-response | Active-turn steering and finer-grained streams for CLI bridges |
 | Safe project instruction/skill reads and explicit tool contracts | Broader skill/MCP client discovery and management |
-| Approvals, process cancellation, worktree orchestration | OS sandboxing and per-edit undo for V2 local tools |
+| Approvals, process cancellation, worktree orchestration | OS sandboxing and broader undo for arbitrary shell/tool effects |
 
 Use the [security policy](../SECURITY.md) to understand the current process and repository boundaries. The V2 Web Cockpit (`tf ui`) is a local dashboard for sessions, plans, runs and safe Git diffs.
