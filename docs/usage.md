@@ -88,7 +88,7 @@ Recommended project checks:
 
 Use the existing TaskForge delivery tools to inspect candidate diffs, verify checkpoints and apply or open a pull request. Do not treat generated model content as proof of integration.
 
-The V2 /undo command applies to delivered worktree runs only. It does not yet guarantee rollback of arbitrary local write_file changes. Review Git status before restoring any files.
+The V2 `/undo` command first restores the latest local `write_file` checkpoint if its on-disk content still matches the recorded postimage. `/undo local` explicitly selects local undo; `/undo run` selects the last applied worktree run. If the file changed after TaskForge wrote it, undo refuses to overwrite those newer changes. This is a lightweight per-file checkpoint, not an OS-level snapshot or rollback of arbitrary shell commands.
 
 ## 6. Persistent sessions and recovery
 
