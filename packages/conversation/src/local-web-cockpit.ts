@@ -1,20 +1,21 @@
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as http from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { GitService } from '@taskforge/workspace';
+import type { GitService } from '@taskforge/workspace';
+import { ProcessRunner } from '@taskforge/execution';
+import { getReadOnlyGitStatus, prepareReadOnlyGit } from './v2/read-only-git.js';
+import type { AgentSession } from './v2/agent-session.js';
+import { SessionStore } from './v2/session-store.js';
 import { RunRepository, TaskForgeDatabase } from '@taskforge/persistence';
-import { loadLivingPlan } from './living-plan.js';
 import { addProjectMemoryEntry, loadProjectMemory } from './project-memory.js';
-import { DirectTelemetryStore } from './direct-telemetry.js';
-import { SpecialtyRouter } from './specialty-router.js';
-import { loadMultiRepoWorkspace } from './multi-repo.js';
 
 export interface LocalWebCockpitOptions {
   repoRoot: string;
   db: TaskForgeDatabase;
+  /** Retained only for source compatibility. All reads use safe V2 Git inspection. */
   gitService?: GitService;
+  session?: AgentSession;
   port?: number;
   host?: string;
   onAction?: (action: string, payload: Record<string, unknown>) => Promise<{ ok: boolean; message: string }>;
@@ -54,37 +55,24 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
   return files;
 }
 
-function listCouncilReports(repoRoot: string): Array<{ id: string; path: string; preview: string; content: string }> {
-  const dir = path.join(repoRoot, '.taskforge', 'councils');
-  if (!fs.existsSync(dir)) return [];
-  try {
-    return fs
-      .readdirSync(dir)
-      .filter((f) => f.endsWith('.md'))
-      .sort()
-      .reverse()
-      .slice(0, 12)
-      .map((name) => {
-        const full = path.join(dir, name);
-        const content = fs.readFileSync(full, 'utf8');
-        const firstLine = content.split('\n').find((l) => l.startsWith('> **Problem:**')) ?? name;
-        return {
-          id: name.replace(/\.md$/, ''),
-          path: `.taskforge/councils/${name}`,
-          preview: firstLine.replace(/^>\s*\*\*Problem:\*\*\s*/, '').slice(0, 120),
-          content: content.slice(0, 12000),
-        };
-      });
-  } catch {
-    return [];
-  }
+async function safeGitDiff(repoRoot: string): Promise<string> {
+  const prepared = await prepareReadOnlyGit(repoRoot);
+  const result = await ProcessRunner.run({
+    command: 'git',
+    args: [
+      ...prepared.args, '-c', 'diff.external=', '-c', 'diff.trustExitCode=false',
+      'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', 'HEAD',
+    ],
+    cwd: repoRoot, env: prepared.env, timeoutMs: 30_000,
+  });
+  if (result.timedOut || result.cancelled || result.exitCode !== 0) throw new Error('Safe Git diff failed.');
+  return result.stdout.slice(0, 512 * 1024);
 }
 
 /**
  * Zero-dependency, strictly localhost (`127.0.0.1`) Web Cockpit (`tf ui` / `/ui`).
- * Serves a live SSE-powered dashboard over TaskForge's SQLite DB, Living Plan,
- * Debate Council transcripts, Project Memory, Telemetry, and visual side-by-side
- * / unified diffs with 1-click Apply/Undo actions.
+ * Serves a live SSE-powered dashboard over V2 AgentSession snapshots, plans,
+ * tool history, runs, project memory and safely inspected Git changes.
  */
 export class LocalWebCockpitServer {
   private server?: http.Server;
@@ -92,9 +80,7 @@ export class LocalWebCockpitServer {
   private heartbeatTimer?: NodeJS.Timeout;
   private boundPort = 0;
   private readonly host: string;
-  private readonly git: GitService;
-  private readonly directTelemetry: DirectTelemetryStore;
-  private readonly specialtyRouter: SpecialtyRouter;
+  private readonly sessions: SessionStore;
   private readonly actionToken = randomBytes(32).toString('hex');
 
   constructor(private readonly options: LocalWebCockpitOptions) {
@@ -102,9 +88,7 @@ export class LocalWebCockpitServer {
       throw new Error('Local Web Cockpit must bind to 127.0.0.1.');
     }
     this.host = options.host ?? '127.0.0.1';
-    this.git = options.gitService ?? new GitService(options.repoRoot);
-    this.directTelemetry = new DirectTelemetryStore(options.db);
-    this.specialtyRouter = new SpecialtyRouter(options.db, this.directTelemetry);
+    this.sessions = new SessionStore(options.repoRoot);
   }
 
   public get url(): string {
@@ -116,36 +100,41 @@ export class LocalWebCockpitServer {
   }
 
   public async buildStateSnapshot(): Promise<Record<string, unknown>> {
-    const status = await this.git.getStatus(this.options.repoRoot).catch(() => undefined);
-    const diffRaw = await this.git.exec(['diff', 'HEAD'], this.options.repoRoot).catch(() => '');
-    const runs = new RunRepository(this.options.db).listAll().slice(0, 15);
-    const livingPlan = loadLivingPlan(this.options.repoRoot) ?? null;
-    const memory = loadProjectMemory(this.options.repoRoot);
-    const councils = listCouncilReports(this.options.repoRoot);
-    const schedules: unknown[] = [];
-    const multiRepo = loadMultiRepoWorkspace(this.options.repoRoot) ?? null;
-
+    const status = await getReadOnlyGitStatus(this.options.repoRoot).catch(() => undefined);
+    const diffRaw = await safeGitDiff(this.options.repoRoot).catch(() => '');
+    const runs = new RunRepository(this.options.db).listAll().slice(0, 20);
+    const summaries = this.sessions.list().slice(0, 30);
+    let active = this.options.session?.getSnapshot();
+    if (!active) {
+      try { active = this.sessions.latest(); } catch { /* concurrent session owner */ }
+    }
+    const toolHistory = (active?.messages ?? []).slice(-60).flatMap((message) =>
+      message.role === 'assistant' && message.toolCalls
+        ? message.toolCalls.map((call) => ({ type: 'tool_call', name: call.name, id: call.id }))
+        : message.role === 'tool'
+          ? message.results.map((result) => ({ type: 'tool_result', name: result.name, ok: result.ok, output: result.output.slice(0, 300) }))
+          : [],
+    ).slice(-30);
+    const usage = active?.usage;
+    const cacheHitRate = usage?.inputTokens
+      ? Math.round(100 * (usage.cachedInputTokens ?? 0) / usage.inputTokens)
+      : 0;
     return {
       repoName: path.basename(this.options.repoRoot),
       repoRoot: this.options.repoRoot,
       branch: status?.currentBranch ?? 'unknown',
       headCommit: status?.headCommit?.slice(0, 7) ?? '',
       isClean: status?.isClean ?? true,
-      workingDiffFiles: parseUnifiedDiff(diffRaw).map((f) => ({
-        file: f.file,
-        additions: f.additions,
-        deletions: f.deletions,
-      })),
+      workingDiffFiles: parseUnifiedDiff(diffRaw).map(({ file, additions, deletions }) => ({ file, additions, deletions })),
       runs,
-      livingPlan,
-      memory,
-      councils,
-      telemetry: {
-        directSummaries: this.directTelemetry.getAgentSummaries(),
-        specialties: this.specialtyRouter.computeSpecialtyMetrics().slice(0, 10),
-      },
-      schedules,
-      multiRepo,
+      sessions: summaries,
+      activeSession: active ? {
+        id: active.id, title: active.title, mode: active.mode, status: active.status,
+        plan: active.plan, updatedAt: active.updatedAt,
+        usage, cacheHitRate,
+      } : null,
+      toolHistory,
+      memory: loadProjectMemory(this.options.repoRoot),
       updatedAt: new Date().toISOString(),
     };
   }
@@ -243,7 +232,7 @@ export class LocalWebCockpitServer {
     }
 
     if (req.method === 'GET' && parsed.pathname === '/api/diff') {
-      const diffRaw = await this.git.exec(['diff', 'HEAD'], this.options.repoRoot).catch(() => '');
+      const diffRaw = await safeGitDiff(this.options.repoRoot).catch(() => '');
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ files: parseUnifiedDiff(diffRaw) }));
       return;
