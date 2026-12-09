@@ -343,7 +343,7 @@ export class AgenticShell {
         this.lastDynamicContextFields = undefined;
       },
       cacheKey: workspaceCacheKey,
-      isAutoApprove: () => this.policyGate.isAutoApproveEnabled(),
+      isAutoApprove: () => this.policyGate.isAutoApproveEnabled() || this.policyGate.isWorkflowAutoApproveEnabled(),
       maxToolTurns: this.config.coordinator?.maxToolTurns ?? 35,
       onEvent: (event) => {
         if (event.event.type === 'plan_changed') {
@@ -750,7 +750,9 @@ export class AgenticShell {
       ...this.agentSession.getLoadWarnings().map((warning) => `  ${colors.yellow}${warning}${colors.reset}`),
       ...(this.policyGate.isAutoApproveEnabled()
         ? [`  ${colors.gray}Approvals${colors.reset}   ${colors.yellow}⚡ auto-approve (--yes)${colors.reset} ${colors.dim}· toggle with /auto${colors.reset}`]
-        : []),
+        : this.policyGate.isWorkflowAutoApproveEnabled()
+          ? [`  ${colors.gray}Approvals${colors.reset}   ${colors.yellow}⚡ workflow autonomy${colors.reset} ${colors.dim}· /auto off to stop${colors.reset}`]
+          : []),
       '',
       `  ${colors.gray}Workers${colors.reset}`,
       ...agentLines,
