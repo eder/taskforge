@@ -66,6 +66,13 @@ const MCP_RESOURCES = [
   { uri: 'taskforge://memory', name: 'TaskForge Project Memory', mimeType: 'application/json', description: 'Bounded, untrusted project lessons and decisions.' },
 ] as const;
 
+function sessionMetadata(session: ReturnType<TaskForgeClient['getSession']>) {
+  return {
+    id: session.id, title: session.title, mode: session.mode, status: session.status,
+    updatedAt: session.updatedAt, plan: session.plan, usage: session.usage,
+    linkedRunIds: session.linkedRunIds ?? [],
+  };
+}
 function asObject(value: unknown): Record<string, unknown> {
   if (value === undefined) return {};
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Tool arguments must be an object.');
@@ -103,7 +110,7 @@ export class TaskForgeMcpServer {
       const uri = req.params?.uri;
       let data: unknown;
       if (uri === 'taskforge://sessions') data = {
-        active: client.getSession(), sessions: client.listSessions(),
+        active: sessionMetadata(client.getSession()), sessions: client.listSessions(),
       };
       else if (uri === 'taskforge://memory') data = loadProjectMemory(client.repoRoot);
       else return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Unknown resource URI.' } };
@@ -140,10 +147,10 @@ export class TaskForgeMcpServer {
       }
       case 'taskforge_sessions': {
         const action = args.action ?? 'list';
-        if (action === 'list') return JSON.stringify({ active: client.getSession(), sessions: client.listSessions() });
-        if (action === 'resume' && typeof args.id === 'string') return JSON.stringify(client.resume(args.id));
-        if (action === 'fork') return JSON.stringify(client.fork(typeof args.title === 'string' ? args.title : undefined));
-        if (action === 'new') return JSON.stringify(client.newSession(typeof args.title === 'string' ? args.title : undefined));
+        if (action === 'list') return JSON.stringify({ active: sessionMetadata(client.getSession()), sessions: client.listSessions() });
+        if (action === 'resume' && typeof args.id === 'string') return JSON.stringify(sessionMetadata(client.resume(args.id)));
+        if (action === 'fork') return JSON.stringify(sessionMetadata(client.fork(typeof args.title === 'string' ? args.title : undefined)));
+        if (action === 'new') return JSON.stringify(sessionMetadata(client.newSession(typeof args.title === 'string' ? args.title : undefined)));
         throw new Error('Invalid session action or missing session id.');
       }
       case 'taskforge_plan': {
