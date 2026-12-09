@@ -11,6 +11,7 @@ import type { ToolDefinition } from './types.js';
 import { parseReadOnlyCommand } from './read-only-command.js';
 import { prepareReadOnlyGit } from './read-only-git.js';
 import { validateToolArguments } from './tool-validation.js';
+import { recordLocalEditCheckpoint } from './local-edit-checkpoints.js';
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'coverage', '.taskforge', '.next', '.turbo']);
 
@@ -286,30 +287,61 @@ export function createLocalWorkspaceTools(gitService: GitService): ToolDefinitio
       const full = resolveSafeWorkspacePath(ctx.repoRoot, relPath);
       const mode = args.mode === 'replace' ? 'replace' : 'overwrite';
 
-      if (mode === 'replace') {
-        const target = typeof args.target === 'string' ? args.target : '';
-        const replacement = typeof args.replacement === 'string' ? args.replacement : '';
-        if (!target) return { ok: false, output: 'mode="replace" requires a non-empty "target" string.' };
-        if (!fs.existsSync(full)) return { ok: false, output: `File not found: ${relPath}` };
-        const existing = fs.readFileSync(full, 'utf8');
-        if (!existing.includes(target)) {
-          return { ok: false, output: `Target text not found in ${relPath}.` };
+      // Snapshot the exact before-image and require a matching post-image for undo.
+      const exists = fs.existsSync(full);
+      if (exists) {
+        const stat = fs.lstatSync(full);
+        if (!stat.isFile() || stat.isSymbolicLink()) {
+          return { ok: false, output: 'Refusing to overwrite a non-regular file or symlink.' };
         }
-        const targetIndex = existing.indexOf(target);
-        if (existing.indexOf(target, targetIndex + 1) !== -1) {
-          return { ok: false, output: `Target text occurs more than once in ${relPath}; include enough context to identify one occurrence.` };
-        }
-        const updated = existing.slice(0, targetIndex) + replacement + existing.slice(targetIndex + target.length);
-        fs.writeFileSync(full, updated, 'utf8');
-        await ctx.onRepoStateChanged?.();
-        return { ok: true, output: `Updated ${relPath} (replaced target snippet).` };
       }
-
-      const content = typeof args.content === 'string' ? args.content : '';
+      const existing = exists ? fs.readFileSync(full, 'utf8') : undefined;
+      let updated: string;
+      if (mode === 'replace') {
+        const target = args.target as string;
+        const replacement = args.replacement as string;
+        if (existing === undefined) return { ok: false, output: 'File not found: ' + relPath };
+        const targetIndex = existing.indexOf(target);
+        if (targetIndex < 0) return { ok: false, output: 'Target text not found in ' + relPath + '.' };
+        if (existing.indexOf(target, targetIndex + 1) !== -1) {
+          return { ok: false, output: 'Target text occurs more than once in ' + relPath + '; provide more context.' };
+        }
+        updated = existing.slice(0, targetIndex) + replacement + existing.slice(targetIndex + target.length);
+      } else {
+        updated = args.content as string;
+      }
+      if (updated === existing) return { ok: true, output: 'No file changes needed: ' + relPath };
+      const checkpointId = recordLocalEditCheckpoint(ctx.repoRoot, relPath, existing, updated);
       fs.mkdirSync(path.dirname(full), { recursive: true });
-      fs.writeFileSync(full, content, 'utf8');
+      const flags = fs.constants.O_NOFOLLOW ?? 0;
+      let fd: number | undefined;
+      try {
+        fd = exists
+          ? fs.openSync(full, fs.constants.O_RDWR | flags)
+          : fs.openSync(full, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | flags, 0o600);
+        if (exists) {
+          const current = fs.readFileSync(fd, 'utf8');
+          if (current !== existing) {
+            return { ok: false, output: 'File changed concurrently; refusing to overwrite user edits.' };
+          }
+          fs.ftruncateSync(fd, 0);
+        }
+        const buffer = Buffer.from(updated, 'utf8');
+        let offset = 0;
+        while (offset < buffer.byteLength) {
+          offset += fs.writeSync(fd, buffer, offset, buffer.length - offset, offset);
+        }
+        fs.fsyncSync(fd);
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
       await ctx.onRepoStateChanged?.();
-      return { ok: true, output: `Wrote ${content.length} bytes to ${relPath}.` };
+      const action = mode === 'replace' ? 'Updated' : 'Wrote';
+      return {
+        ok: true,
+        output: action + ' ' + relPath + (checkpointId ? ' (local checkpoint ' + checkpointId + ')' : ''),
+        data: { checkpointId },
+      };
     },
   };
 
