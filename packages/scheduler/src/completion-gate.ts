@@ -380,11 +380,7 @@ export class CompletionGate {
       if (baseCommit && resultingCommit && resultingCommit !== baseCommit) {
         try {
           commitsProduced.push(resultingCommit);
-          const diffOut = await git.exec(['diff', '--name-only', baseCommit, resultingCommit], ctx.worktreePath);
-          const files = diffOut
-            .split('\n')
-            .map((l) => l.trim())
-            .filter(Boolean);
+          const files = await git.getDiffChangedPaths(baseCommit, resultingCommit, ctx.worktreePath);
           for (const f of files) {
             if (!filesModified.includes(f)) {
               filesModified.push(f);

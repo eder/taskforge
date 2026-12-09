@@ -160,6 +160,59 @@ describe.concurrent('allowedScope enforcement', () => {
     });
   });
 
+  it('accepts an exact scope containing Unicode punctuation and spaces', async () => {
+    await withGitSandbox(async (sandbox) => {
+      const file = 'knowledge/phase1_LinkedIn Engineering Manager： Prioritization [CJVpg4enHPA].md';
+      const task = scopedTask();
+      task.contract.allowedScope = [file];
+      const db = new TaskForgeDatabase(':memory:');
+      const registry = new AgentRegistry(false);
+      const agent = new WritingAgent(() => [file]);
+      registry.register(agent);
+      const config = getDefaultConfig();
+      config.verification.tests = false;
+      config.verification.lint = false;
+      config.verification.typecheck = false;
+      config.verification.review = false;
+      const graph = new TaskGraph();
+      graph.addTask(task);
+      const orchestrator = new RunOrchestrator({
+        repoRoot: sandbox.root, config, database: db, agentRegistry: registry,
+        router: {
+          id: 'unicode-scope-test',
+          route: async () => ({
+            strategy: 'single', complexity: 'low', risk: 'low', uncertainty: 'low',
+            teamSize: 1,
+            roles: [{ role: 'implementer', requiredCapabilities: ['canRead', 'canWrite'], objective: 'Implement', preferredAgent: agent.id }],
+            communication: { required: false, initialAlignment: false, synthesisBeforeImplementation: false },
+            reason: 'scope regression',
+          }),
+        },
+        gitService: sandbox.git, worktreeManager: sandbox.worktrees,
+      });
+      try {
+        const outcome = await orchestrator.run('Extract transcript evidence', { preplannedGraph: graph });
+        expect(outcome.status).toBe('completed');
+        expect(new EventRepository(db).listByRun(outcome.runId).filter((e) => e.type === 'SCOPE_VIOLATION')).toEqual([]);
+      } finally { db.close(); }
+    });
+  });
+
+  it('preserves newlines and leading/trailing spaces in NUL-delimited Git paths', async () => {
+    await withGitSandbox(async (sandbox) => {
+      const file = 'knowledge/  résumé： interview\nquestions .md';
+      const git = new GitService(sandbox.root);
+      const base = await git.getHeadCommit();
+      const target = path.join(sandbox.root, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, 'transcript evidence\n');
+      const head = await git.stageAndCommit('test: Unicode path with newline and spaces', sandbox.root);
+      expect(await git.getDiffChangedPaths(base, head)).toEqual([file]);
+      expect(filesOutsideScope([file], await git.getDiffChangedPaths(base, head))).toEqual([]);
+      expect(filesOutsideScope(['knowledge/other/**'], await git.getDiffChangedPaths(base, head))).toEqual([file]);
+    });
+  });
+
   it('rejects a change that touches files outside the scope and never integrates it', async () => {
     await withGitSandbox(async (sandbox) => {
       const agent = new WritingAgent(() => ['src/auth/login.ts', 'src/billing/charge.ts']);

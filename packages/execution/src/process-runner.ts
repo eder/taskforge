@@ -1,4 +1,5 @@
 import { spawn, ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { sanitizeEnvironment, EnvironmentPolicy } from './env-sanitizer.js';
@@ -66,6 +67,8 @@ export class ProcessRunner {
       const startTime = Date.now();
       let stdout = '';
       let stderr = '';
+      const stdoutDecoder = new StringDecoder('utf8');
+      const stderrDecoder = new StringDecoder('utf8');
       let timedOut = false;
       let cancelled = false;
       let timer: NodeJS.Timeout | undefined;
@@ -184,14 +187,14 @@ export class ProcessRunner {
       }
 
       child.stdout?.on('data', (data: Buffer) => {
-        const text = data.toString();
+        const text = stdoutDecoder.write(data);
         stdout += text;
         if (logStream) logStream.write(data);
         if (onStdout) onStdout(text);
       });
 
       child.stderr?.on('data', (data: Buffer) => {
-        const text = data.toString();
+        const text = stderrDecoder.write(data);
         stderr += text;
         if (logStream) logStream.write(data);
         if (onStderr) onStderr(text);
@@ -209,6 +212,8 @@ export class ProcessRunner {
       });
 
       child.on('close', (code, signal) => {
+        stdout += stdoutDecoder.end();
+        stderr += stderrDecoder.end();
         cleanup();
         const durationMs = Date.now() - startTime;
         const exitCode = code ?? (signal ? 128 : 1);
