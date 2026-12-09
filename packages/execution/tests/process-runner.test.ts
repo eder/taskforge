@@ -58,6 +58,29 @@ describe('Execution - ProcessRunner', () => {
     expect(result.cancelled).toBe(false);
   });
 
+  it('reassembles UTF-8 characters split across process stdout and stderr chunks', async () => {
+    const code = [
+      'process.stdout.write(Buffer.from([0xef]));',
+      'process.stderr.write(Buffer.from([0xe2]));',
+      'setTimeout(() => {',
+      '  process.stdout.write(Buffer.from([0xbc]));',
+      '  process.stderr.write(Buffer.from([0x82]));',
+      '}, 20);',
+      'setTimeout(() => {',
+      '  process.stdout.write(Buffer.from([0x9a]));',
+      '  process.stderr.write(Buffer.from([0xac]));',
+      '}, 50);',
+    ].join('\\n').replaceAll('\\n', '\n');
+    const result = await ProcessRunner.run({
+      command: process.execPath,
+      args: ['-e', code],
+      timeoutMs: 5_000,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe('：');
+    expect(result.stderr).toBe('€');
+  });
+
   it('handles command timeouts cleanly', async () => {
     const result = await ProcessRunner.run({
       command: 'node',
