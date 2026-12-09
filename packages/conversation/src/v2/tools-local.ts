@@ -318,7 +318,7 @@ export function createLocalWorkspaceTools(gitService: GitService): ToolDefinitio
       try {
         fd = exists
           ? fs.openSync(full, fs.constants.O_RDWR | flags)
-          : fs.openSync(full, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | flags, 0o600);
+          : fs.openSync(full, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | flags, 0o666);
         if (exists) {
           const current = fs.readFileSync(fd, 'utf8');
           if (current !== existing) {

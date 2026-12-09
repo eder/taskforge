@@ -82,7 +82,6 @@ import {
   theme,
   colors,
   summarizeGoal,
-  LocalWebCockpitServer,
   TaskForgeMcpServer,
   TaskForgeClient,
 } from '@taskforge/conversation';
@@ -1670,10 +1669,8 @@ export function createCli(): Command {
       const repoRoot = process.cwd();
       const client = new TaskForgeClient({ repoRoot });
       const port = parseInt(opts.port ?? '4310', 10) || 4310;
-      const server = new LocalWebCockpitServer({
-        repoRoot, db: client.shell.getDatabase(), session: client.session, port,
-      });
-      const { url } = await server.start();
+      const server = await client.startLocalUi(port);
+      const { url } = server;
       console.log(`${colors.green}✔${colors.reset} TaskForge Local Cockpit running at ${colors.cyan}${url}${colors.reset} (Ctrl-C to stop)`);
       if (opts.open !== false) server.openInBrowser();
 

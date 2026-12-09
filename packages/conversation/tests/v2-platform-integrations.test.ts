@@ -80,6 +80,25 @@ describe('TaskForge v2 Platform Integrations (SDK, Local Web Cockpit & MCP Serve
         expect(state.activeSession?.plan).toBeDefined();
         expect(state.sessions?.length).toBeGreaterThan(0);
         expect(state.memory?.some((m) => m.text.includes('pnpm lint'))).toBe(true);
+
+        // Verify live AgentSession subscription pushes SSE immediately (< 1s, without waiting for 3s heartbeat)
+        const abortSse = new AbortController();
+        const sseRes = await fetch(`${ui.url}/api/events`, { signal: abortSse.signal });
+        const reader = sseRes.body!.getReader();
+        const decoder = new TextDecoder();
+        try {
+          // Consume initial snapshot frame
+          await reader.read();
+          client.setMode('code');
+          const pushed = await Promise.race([
+            reader.read(),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE push timed out')), 1000)),
+          ]);
+          expect(decoder.decode(pushed.value)).toContain('"mode":"code"');
+        } finally {
+          reader.releaseLock();
+          abortSse.abort();
+        }
       } finally {
         await ui.stop();
       }

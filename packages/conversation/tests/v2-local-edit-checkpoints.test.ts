@@ -60,4 +60,20 @@ describe('V2 local write_file checkpoints and undo', () => {
     const policy = new PolicyGate(repo, { mode: 'plan', autoApprove: true });
     expect(policy.evaluate(tool, { id: 'c', name: 'write_file', args: { path: 'a.txt', content: 'x' } }).decision).toBe('deny');
   });
+  it('creates new files with standard readable permissions and preserves executable file modes on undo', async () => {
+    expect((await write(repo, { path: 'public.ts', content: 'export const ok = 1;\n' })).ok).toBe(true);
+    const createdMode = fs.statSync(path.join(repo, 'public.ts')).mode & 0o777;
+    const defaultFsFile = path.join(repo, 'reference.ts');
+    fs.writeFileSync(defaultFsFile, 'ref\n');
+    const expectedMode = fs.statSync(defaultFsFile).mode & 0o777;
+    expect(createdMode).toBe(expectedMode);
+
+    const scriptPath = path.join(repo, 'run.sh');
+    fs.writeFileSync(scriptPath, '#!/bin/sh\necho v1\n', { mode: 0o755 });
+    fs.chmodSync(scriptPath, 0o755);
+    expect((await write(repo, { path: 'run.sh', mode: 'replace', target: 'echo v1', replacement: 'echo v2' })).ok).toBe(true);
+    expect(undoLatestLocalEdit(repo)).toMatchObject({ path: 'run.sh', removed: false });
+    expect(fs.readFileSync(scriptPath, 'utf8')).toBe('#!/bin/sh\necho v1\n');
+    expect(fs.statSync(scriptPath).mode & 0o777).toBe(0o755);
+  });
 });
