@@ -54,6 +54,15 @@ describe('TaskForge v2 Platform Integrations (SDK, Local Web Cockpit & MCP Serve
       expect(health).toContain('TaskForge System Health');
       expect(health).toContain('gpt-5.4-nano');
 
+      const structured = await client.send('Inspect project state');
+      expect(structured.kind).toBe('message');
+      expect(client.session.getSnapshot().messages.length).toBeGreaterThan(0);
+      expect(client.getSession().mode).toBe('code');
+      client.setMode('plan');
+      expect(client.getSession().mode).toBe('plan');
+      const forked = client.fork('Independent plan');
+      expect(forked.parentSessionId).toBeDefined();
+      expect(client.listSessions().some((row) => row.id === forked.id)).toBe(true);
       const dash = plain(await client.run('/dash'));
       expect(dash).toContain('TASKFORGE CONTROL PLANE');
 
@@ -65,8 +74,11 @@ describe('TaskForge v2 Platform Integrations (SDK, Local Web Cockpit & MCP Serve
         expect(ui.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
         const res = await fetch(`${ui.url}/api/state`);
         expect(res.ok).toBe(true);
-        const state = (await res.json()) as { branch?: string; memory?: Array<{ text: string }> };
+        const state = (await res.json()) as { branch?: string; memory?: Array<{ text: string }>; activeSession?: { plan: unknown; mode: string; usage?: unknown }; sessions?: Array<{id: string}> };
         expect(state.branch).toBe('main');
+        expect(state.activeSession?.mode).toBe('plan');
+        expect(state.activeSession?.plan).toBeDefined();
+        expect(state.sessions?.length).toBeGreaterThan(0);
         expect(state.memory?.some((m) => m.text.includes('pnpm lint'))).toBe(true);
       } finally {
         await ui.stop();
@@ -80,10 +92,7 @@ describe('TaskForge v2 Platform Integrations (SDK, Local Web Cockpit & MCP Serve
   it('serves decoupled MCP JSON-RPC 2.0 requests cleanly over v2 TaskForgeClient', async () => {
     const db = new TaskForgeDatabase(':memory:');
     const client = new TaskForgeClient({ repoRoot, database: db, modelClient: stubModel });
-    const mcp = new TaskForgeMcpServer({
-      repoRoot,
-      executeShellCommand: (cmd) => client.run(cmd),
-    });
+    const mcp = new TaskForgeMcpServer({ client });
 
     try {
       const initRes = await mcp.handleRequest({ jsonrpc: '2.0', id: 1, method: 'initialize' });
@@ -94,14 +103,23 @@ describe('TaskForge v2 Platform Integrations (SDK, Local Web Cockpit & MCP Serve
       expect(result.tools?.map((t) => t.name)).toContain('taskforge_status');
       expect(result.tools?.map((t) => t.name)).toContain('taskforge_memory');
 
-      const addMem = await mcp.handleRequest({
-        jsonrpc: '2.0',
-        id: 3,
-        method: 'tools/call',
-        params: { name: 'taskforge_memory', arguments: { action: 'add', text: 'Use strict TypeScript' } },
-      });
-      expect(addMem?.error).toBeUndefined();
-      expect(client.getMemory().some((m) => m.text.includes('strict TypeScript'))).toBe(true);
+      expect(result.tools?.map((t) => t.name)).toContain('taskforge_sessions');
+      expect(result.tools?.map((t) => t.name)).toContain('taskforge_plan');
+      expect(result.tools?.map((t) => t.name)).toContain('taskforge_code_graph');
+      expect(result.tools?.map((t) => t.name)).not.toContain('taskforge_blueprint');
+      const resources = await mcp.handleRequest({ jsonrpc: '2.0', id: 3, method: 'resources/list' });
+      expect(JSON.stringify(resources)).toContain('taskforge://sessions');
+      const plan = await mcp.handleRequest({ jsonrpc: '2.0', id: 4, method: 'tools/call',
+        params: { name: 'taskforge_ask', arguments: { prompt: 'Inspect the README' } } });
+      expect(JSON.stringify(plan)).toContain('OK from v2 coordinator');
+      expect(client.getSession().mode).toBe('plan');
+      const forbidden = await mcp.handleRequest({ jsonrpc: '2.0', id: 5, method: 'tools/call',
+        params: { name: 'taskforge_memory', arguments: { action: 'add', text: 'bypass policy' } } });
+      expect(JSON.stringify(forbidden)).toContain('isError');
+      expect(client.getMemory().some((m) => m.text.includes('bypass policy'))).toBe(false);
+      const sessions = await mcp.handleRequest({ jsonrpc: '2.0', id: 6, method: 'resources/read',
+        params: { uri: 'taskforge://sessions' } });
+      expect(JSON.stringify(sessions)).toContain(client.getSession().id);
     } finally {
       client.close();
       db.close();
