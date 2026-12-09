@@ -21,7 +21,8 @@ export class RepositoryNotReadyError extends Error {
 export class GitService {
   constructor(private repoRoot: string) {}
 
-  async exec(args: string[], cwd: string = this.repoRoot): Promise<string> {
+  /** Preserve exact Git output, including NUL path separators. */
+  async execRaw(args: string[], cwd: string = this.repoRoot): Promise<string> {
     const result = await ProcessRunner.run({
       command: 'git',
       args,
@@ -34,16 +35,42 @@ export class GitService {
       },
       timeoutMs: 30000,
     });
-
-    if (result.exitCode !== 0) {
-      throw new RepositoryError(`Git command failed: git ${args.join(' ')}\n${result.stderr}`, {
-        args,
-        exitCode: result.exitCode,
-        stderr: result.stderr,
+    if (result.exitCode !== 0 || result.timedOut || result.cancelled) {
+      throw new RepositoryError('Git command failed: git ' + args.join(' ') + '\n' + result.stderr, {
+        args, exitCode: result.exitCode, stderr: result.stderr,
       });
     }
+    return result.stdout;
+  }
 
-    return result.stdout.trim();
+  async exec(args: string[], cwd: string = this.repoRoot): Promise<string> {
+    return (await this.execRaw(args, cwd)).trim();
+  }
+
+  /**
+   * Return unchanged, NUL-delimited Git paths. Default core.quotePath escapes
+   * Unicode filenames into octal sequences, which must never be compared to
+   * allowedScope. Also supports embedded newlines and whitespace in filenames.
+   * Git failures are propagated (fail closed).
+   */
+  async getDiffChangedPaths(
+    fromRef: string,
+    toRef: string,
+    cwd: string = this.repoRoot,
+    threeDot = false,
+  ): Promise<string[]> {
+    const separator = threeDot ? '...' : '..';
+    const out = await this.execRaw([
+      '-c', 'core.quotepath=false',
+      '-c', 'core.fsmonitor=false',
+      'diff', '--no-ext-diff', '--no-textconv', '--name-only', '-z',
+      fromRef + separator + toRef,
+    ], cwd);
+    if (!out) return [];
+    if (!out.endsWith('\0')) {
+      throw new Error('Git diff returned an incomplete NUL-delimited path list.');
+    }
+    return out.slice(0, -1).split('\0');
   }
 
   async execGit(args: string[], cwd: string = this.repoRoot): Promise<string> {
