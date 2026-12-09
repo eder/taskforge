@@ -627,12 +627,13 @@ export class CoordinatorAgent {
           looksLikeRedundantPermissionQuestion(finalText)
         ) {
           turn.autoNudges++;
-          this.notifyProgress(ctx, `⚡ Auto-approve active: continuing autonomously without asking permission (${turn.autoNudges}/2)...`);
+          this.notifyProgress(ctx, `⚡ Continuing the authorized workflow without a redundant question (${turn.autoNudges}/4)...`);
           this.history.push({
             role: 'user',
             text:
-              '[AUTO-APPROVE ACTIVE] Do NOT ask for permission ("Deseja que eu faça isso?" / "Como prefere proceder?"). ' +
-              'Execute the concrete next step you just proposed right now using your tools, verify it, and only stop when the work is finished or genuinely blocked by missing human-only credentials.',
+              '[WORKFLOW CONTINUATION] Do not ask whether to proceed with a phase already requested by the user. ' +
+              'Continue the concrete next step with the available tools. Respect PolicyGate approvals, budgets, and mode restrictions. ' +
+              'Only stop for a genuine blocker, missing human credentials, or a task outside the agreed scope.',
           });
           await this.checkpoint();
           continue;
