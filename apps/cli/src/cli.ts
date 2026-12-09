@@ -1663,7 +1663,7 @@ export function createCli(): Command {
   // Wave J: Strictly-local Web Cockpit (`tf ui`)
   program
     .command('ui')
-    .description('Launch the strictly-local Web Cockpit (127.0.0.1) with visual diff, Living Plan & Council viewer')
+    .description('Launch the strictly-local V2 Web Cockpit (127.0.0.1) with sessions, plan and diffs')
     .option('-p, --port <port>', 'Port on 127.0.0.1', '4310')
     .option('--no-open', 'Do not auto-open the browser')
     .action(async (opts: { port?: string; open?: boolean }) => {
@@ -1696,10 +1696,7 @@ export function createCli(): Command {
     .action(async () => {
       const repoRoot = process.cwd();
       const client = new TaskForgeClient({ repoRoot });
-      const mcp = new TaskForgeMcpServer({
-        repoRoot,
-        executeShellCommand: (cmd) => client.run(cmd),
-      });
+      const mcp = new TaskForgeMcpServer({ client });
       await mcp.serveStdio();
       client.close();
     });
