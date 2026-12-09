@@ -43,7 +43,7 @@ Example conversation:
     /fork Alternative approach
     /resume ses-<id>
 
-For long Phase 1 → Phase 2 → Phase 3 tasks, run `/code` and opt in once with `/auto workflow`: the coordinator can dispatch/resume worktree runs and locally apply their results without repeated permission prompts. Direct `write_file`, shell commands, PR publication, discard and undo still require explicit approval. `/auto off` disables workflow autonomy. The scoped grant ends when the session is cleared, switched, resumed or forked; it is not serialized. This saves confirmation steps but can still consume worker quotas.
+For long Phase 1 → Phase 2 → Phase 3 tasks, launch `tf --workflow` (or enable `/auto workflow` in an existing code-mode session): the coordinator can dispatch/resume worktree runs and locally apply their results without repeated permission prompts. Direct `write_file`, shell commands, PR publication, discard and undo still require explicit approval. `/auto off` disables workflow autonomy. The scoped grant ends when the session is cleared, switched, resumed or forked; it is not serialized. This saves confirmation steps but can still consume worker quotas.
 
 Plan mode permits repository inspection and update_plan session metadata. It blocks file writes, mutating shell commands, writable worktree delegation and delivery, even with autoapproval enabled. Code mode permits implementation only under PolicyGate controls.
 
