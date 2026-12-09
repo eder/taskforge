@@ -130,6 +130,7 @@ export function undoLatestLocalEdit(repoRoot: string): { path: string; removed: 
     try {
       fd = fs.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
       fs.writeFileSync(fd, latest.before!, 'utf8');
+      fs.fchmodSync(fd, stat.mode & 0o777);
       fs.fsyncSync(fd);
       fs.closeSync(fd);
       fd = undefined;

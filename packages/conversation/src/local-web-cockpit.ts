@@ -78,6 +78,7 @@ export class LocalWebCockpitServer {
   private server?: http.Server;
   private readonly sseClients = new Set<http.ServerResponse>();
   private heartbeatTimer?: NodeJS.Timeout;
+  private unsubscribeSession?: () => void;
   private boundPort = 0;
   private readonly host: string;
   private readonly sessions: SessionStore;
@@ -159,6 +160,12 @@ export class LocalWebCockpitServer {
       });
     });
 
+    this.unsubscribeSession = this.options.session?.subscribe((envelope) => {
+      if (envelope.event.type !== 'text_delta') {
+        void this.broadcastState();
+      }
+    });
+
     this.heartbeatTimer = setInterval(() => {
       void this.broadcastState();
     }, 3000);
@@ -168,6 +175,8 @@ export class LocalWebCockpitServer {
   }
 
   public async stop(): Promise<void> {
+    this.unsubscribeSession?.();
+    this.unsubscribeSession = undefined;
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;

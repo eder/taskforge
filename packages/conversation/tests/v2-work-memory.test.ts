@@ -9,6 +9,9 @@ import {
 } from '../src/project-memory.js';
 import { createProjectMemoryTools } from '../src/v2/tools-memory.js';
 import { PolicyGate } from '../src/v2/policy-gate.js';
+import { AgenticShell } from '../src/v2/agentic-shell.js';
+import { AgentRegistry } from '@taskforge/agents';
+import type { ModelTurnRequest } from '../src/v2/types.js';
 
 describe('v2 durable lessons and project memory', () => {
   let repo: string;
@@ -77,5 +80,44 @@ describe('v2 durable lessons and project memory', () => {
     addProjectMemoryEntry(repo, 'Known pitfall with repository state', 'pitfall');
     const selected = await read.execute({ query: 'pitfall' }, { repoRoot: repo });
     expect(selected.output).toContain('#2 [pitfall]');
+  });
+
+  it('supports /memory slash commands across plan/code modes and injects deltas into the next turn', async () => {
+    const seenMessages: string[] = [];
+    const shell = new AgenticShell({
+      repoRoot: repo,
+      freshSession: true,
+      mode: 'plan',
+      agentRegistry: new AgentRegistry(false),
+      modelClient: {
+        id: 'memory-test',
+        async describe() { return { provider: 'test', model: 'test', ready: true }; },
+        async generateTurn(req: ModelTurnRequest) {
+          const last = req.messages.at(-1);
+          if (last && last.role === 'user') seenMessages.push(last.text);
+          return { text: 'ok', toolCalls: [], providerLabel: 'test' };
+        },
+      },
+    });
+    try {
+      expect(await shell.handleInput('/memory')).toContain('No project memory');
+      expect(await shell.handleInput('/memory add pitfall never skip fsmonitor checks')).toContain('Use /code');
+      expect(loadProjectMemory(repo)).toEqual([]);
+
+      await shell.handleInput('/code');
+      expect(await shell.handleInput('/memory add pitfall never skip fsmonitor checks')).toContain('Saved memory #1');
+      expect(await shell.handleInput('/memory')).toContain('#1 [pitfall] never skip fsmonitor checks');
+
+      await shell.handleInput('Check workspace');
+      expect(seenMessages.at(-1)).toContain('[pitfall] never skip fsmonitor checks');
+
+      expect(await shell.handleInput('/memory remove 1')).toContain('removed');
+      expect(loadProjectMemory(repo)).toEqual([]);
+      expect(await shell.handleInput('/memory add lesson second verified insight')).toContain('Saved memory #1');
+      expect(await shell.handleInput('/memory clear')).toContain('cleared');
+      expect(loadProjectMemory(repo)).toEqual([]);
+    } finally {
+      shell.close();
+    }
   });
 });

@@ -1206,7 +1206,7 @@ export class AgenticShell {
     if (text === '/memory' || text.startsWith('/memory ')) {
       const command = text.slice('/memory'.length).trim();
       if (!command) return formatProjectMemoryDisplay(this.repoRoot);
-      const [action, ...rest] = command.split(/s+/);
+      const [action, ...rest] = command.split(/\s+/);
       if (this.policyGate.getMode() === 'plan') {
         return 'Modifying project memory changes workspace state. Use /code before adding, removing, or clearing entries.';
       }
