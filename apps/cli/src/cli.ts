@@ -1668,10 +1668,11 @@ export function createCli(): Command {
     .option('--no-open', 'Do not auto-open the browser')
     .action(async (opts: { port?: string; open?: boolean }) => {
       const repoRoot = process.cwd();
-      const config = loadConfig();
-      const db = new TaskForgeDatabase(config.execution.databasePath);
+      const client = new TaskForgeClient({ repoRoot });
       const port = parseInt(opts.port ?? '4310', 10) || 4310;
-      const server = new LocalWebCockpitServer({ repoRoot, db, port });
+      const server = new LocalWebCockpitServer({
+        repoRoot, db: client.shell.getDatabase(), session: client.session, port,
+      });
       const { url } = await server.start();
       console.log(`${colors.green}✔${colors.reset} TaskForge Local Cockpit running at ${colors.cyan}${url}${colors.reset} (Ctrl-C to stop)`);
       if (opts.open !== false) server.openInBrowser();
@@ -1679,7 +1680,7 @@ export function createCli(): Command {
       await new Promise<void>((resolve) => {
         const stop = () => {
           void server.stop().finally(() => {
-            db.close();
+            client.close();
             resolve();
           });
         };
