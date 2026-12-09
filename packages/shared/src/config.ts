@@ -21,7 +21,7 @@ export const AgentConfigSchema = z.object({
   effort: z.enum(AGENT_EFFORT_LEVELS).optional(),
   command: z.string().optional(),
   args: z.array(z.string()).optional(),
-  env: z.record(z.string()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
   /** Names of extra parent-environment variables to forward to this agent (e.g. SSH_AUTH_SOCK). */
   passEnv: z.array(z.string()).optional(),
 });
@@ -79,7 +79,7 @@ export const TaskForgeConfigSchema = z.object({
     .object({
       mode: z.enum(['interactive', 'headless']).default('interactive'),
     })
-    .default({ mode: 'interactive' }),
+    .prefault({ mode: 'interactive' }),
   planner: z
     .object({
       agent: z.string().default('claude'),
@@ -92,7 +92,7 @@ export const TaskForgeConfigSchema = z.object({
        */
       agentPlanning: z.enum(['auto', 'always', 'never']).default('auto'),
     })
-    .default({ agent: 'claude', maxTasks: 6, agentPlanning: 'auto' }),
+    .prefault({ agent: 'claude', maxTasks: 6, agentPlanning: 'auto' }),
   router: z
     .object({
       provider: z.enum(['openai', 'ollama', 'static', 'adaptive']).default('openai'),
@@ -106,7 +106,7 @@ export const TaskForgeConfigSchema = z.object({
       /** How long the planner waits for the model before falling back to a simpler plan. */
       timeoutSeconds: z.number().int().positive().default(60),
     })
-    .default({
+    .prefault({
       provider: 'openai',
       model: 'gpt-4o-mini',
       escalationModel: 'gpt-4o',
@@ -125,7 +125,7 @@ export const TaskForgeConfigSchema = z.object({
       maxToolTurns: z.number().int().positive().default(35),
       timeoutSeconds: z.number().int().positive().default(180),
     })
-    .default({
+    .prefault({
       provider: 'auto',
       reasoningEffort: 'low',
       maxToolTurns: 35,
@@ -169,7 +169,7 @@ export const TaskForgeConfigSchema = z.object({
         .regex(/^\d+[smhdw]$/, 'Use a number plus s, m, h, d or w (e.g. 7d)')
         .optional(),
     })
-    .default({
+    .prefault({
       maxParallelTasks: 3,
       defaultTimeoutMinutes: 30,
       worktreesDir: '.taskforge/worktrees',
@@ -188,12 +188,12 @@ export const TaskForgeConfigSchema = z.object({
        */
       reviewFixPasses: z.number().int().min(0).default(1),
     })
-    .default({
+    .prefault({
       maxAgentsPerTask: 3,
       maxMessagesPerRound: 6,
       maxRounds: 3,
     }),
-  agents: z.record(AgentConfigSchema).default({
+  agents: z.record(z.string(), AgentConfigSchema).prefault({
     claude: { enabled: true, maxParallel: 1 },
     codex: { enabled: true, maxParallel: 2 },
     agy: { enabled: true, maxParallel: 1 },
@@ -207,12 +207,12 @@ export const TaskForgeConfigSchema = z.object({
       /** Upper bound on the characters of earlier output given to the planner and agents. */
       maxChars: z.number().int().positive().default(12000),
     })
-    .default({ carryOver: true, maxAgeHours: 24, maxChars: 12000 }),
+    .prefault({ carryOver: true, maxAgeHours: 24, maxChars: 12000 }),
   ownership: z
     .object({
       rules: z.array(OwnershipRuleSchema).default([]),
     })
-    .default({ rules: [] }),
+    .prefault({ rules: [] }),
   verification: z
     .object({
       tests: z.boolean().default(true),
@@ -234,10 +234,10 @@ export const TaskForgeConfigSchema = z.object({
       preflight: z.boolean().default(true),
       /** Extra environment variable names verification commands may see (secret-looking names are otherwise withheld). */
       passEnv: z.array(z.string()).default([]),
-      dualReview: DualReviewSchema.default({}),
-      semanticAudit: SemanticAuditSchema.default({}),
+      dualReview: DualReviewSchema.prefault({}),
+      semanticAudit: SemanticAuditSchema.prefault({}),
     })
-    .default({
+    .prefault({
       tests: true,
       lint: true,
       typecheck: true,
@@ -253,9 +253,9 @@ export const TaskForgeConfigSchema = z.object({
           enabled: z.enum(['auto', 'always', 'never']).default('auto'),
           mode: z.enum(['selective', 'full']).default('selective'),
         })
-        .default({ enabled: 'auto', mode: 'selective' }),
+        .prefault({ enabled: 'auto', mode: 'selective' }),
     })
-    .default({
+    .prefault({
       ecc: { enabled: 'auto', mode: 'selective' },
     }),
   security: z
@@ -263,7 +263,7 @@ export const TaskForgeConfigSchema = z.object({
       allowAutomaticWriteOutsideWorktree: z.boolean().default(false),
       allowAutomaticPush: z.boolean().default(false),
     })
-    .default({
+    .prefault({
       allowAutomaticWriteOutsideWorktree: false,
       allowAutomaticPush: false,
     }),
@@ -275,7 +275,7 @@ export const TaskForgeConfigSchema = z.object({
           outside_workspace: z.enum(['allow', 'deny', 'ask_human']).default('ask_human'),
           delete_files: z.enum(['allow', 'deny', 'ask_human']).default('ask_human'),
         })
-        .default({
+        .prefault({
           workspace_write: 'allow',
           outside_workspace: 'ask_human',
           delete_files: 'ask_human',
@@ -288,7 +288,7 @@ export const TaskForgeConfigSchema = z.object({
           network: z.enum(['allow', 'deny', 'ask_human']).default('ask_human'),
           sudo: z.enum(['allow', 'deny', 'ask_human']).default('deny'),
         })
-        .default({
+        .prefault({
           tests: 'allow',
           lint: 'allow',
           package_install: 'ask_human',
@@ -302,7 +302,7 @@ export const TaskForgeConfigSchema = z.object({
           force_push: z.enum(['allow', 'deny', 'ask_human']).default('deny'),
           merge_main: z.enum(['allow', 'deny', 'ask_human']).default('deny'),
         })
-        .default({
+        .prefault({
           commit: 'allow',
           push: 'ask_human',
           force_push: 'deny',
@@ -310,7 +310,7 @@ export const TaskForgeConfigSchema = z.object({
         }),
       fallback: z.enum(['allow', 'deny', 'ask_human']).default('ask_human'),
     })
-    .default({
+    .prefault({
       filesystem: {
         workspace_write: 'allow',
         outside_workspace: 'ask_human',
@@ -338,7 +338,7 @@ export const TaskForgeConfigSchema = z.object({
       onAuthenticationRequired: z.enum(['fail', 'block']).default('fail'),
       onConfirmationRequired: z.enum(['block', 'fail']).default('block'),
     })
-    .default({
+    .prefault({
       onHumanQuestion: 'block',
       onUnknownPermission: 'deny',
       onAuthenticationRequired: 'fail',
@@ -353,13 +353,13 @@ export const TaskForgeConfigSchema = z.object({
           question: z.enum(['block', 'fail']).default('block'),
           confirmation: z.enum(['block', 'deny']).default('block'),
         })
-        .default({
+        .prefault({
           permission: 'deny',
           question: 'block',
           confirmation: 'block',
         }),
     })
-    .default({
+    .prefault({
       humanResponseTimeout: 1800000,
       onTimeout: {
         permission: 'deny',
@@ -374,7 +374,7 @@ export const TaskForgeConfigSchema = z.object({
         .default('ask_human'),
       targetBranch: z.string().optional(),
     })
-    .default({
+    .prefault({
       mode: 'ask_human',
     }),
   hooks: z
@@ -387,7 +387,7 @@ export const TaskForgeConfigSchema = z.object({
       onAttentionRequired: z.string().optional(),
       timeoutSeconds: z.number().int().positive().default(30),
     })
-    .default({
+    .prefault({
       timeoutSeconds: 30,
     }),
   notifications: z
@@ -397,7 +397,7 @@ export const TaskForgeConfigSchema = z.object({
       /** Play a subtle system alert sound with macOS desktop notifications. */
       sound: z.boolean().default(false),
     })
-    .default({
+    .prefault({
       enabled: false,
       sound: false,
     }),
@@ -410,9 +410,9 @@ export const TaskForgeConfigSchema = z.object({
           production: z.string().default('main'),
           development: z.string().default('develop'),
         })
-        .default({ production: 'main', development: 'develop' }),
+        .prefault({ production: 'main', development: 'develop' }),
     })
-    .default({
+    .prefault({
       workflow: 'trunk',
       branches: { production: 'main', development: 'develop' },
     }),
