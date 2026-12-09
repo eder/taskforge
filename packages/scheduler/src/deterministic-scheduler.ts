@@ -741,13 +741,7 @@ export class DeterministicScheduler {
   ): Promise<string[]> {
     if (!commitHash) return [];
     const base = await this.resolveTaskStartBase(task, commitHash, worktreePath);
-    const out = await new GitService(worktreePath)
-      .exec(['diff', '--name-only', `${base}...${commitHash}`], worktreePath)
-      .catch(() => '');
-    return out
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean);
+    return new GitService(worktreePath).getDiffChangedPaths(base, commitHash, worktreePath, true);
   }
 
   /**
