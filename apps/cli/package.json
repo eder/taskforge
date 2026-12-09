@@ -37,7 +37,6 @@
     "@taskforge/negotiation": "workspace:*",
     "@taskforge/router": "workspace:*",
     "@taskforge/collaboration": "workspace:*",
-    "@taskforge/operator": "workspace:*",
     "@taskforge/conversation": "workspace:*",
     "@taskforge/plugins": "workspace:*",
     "@taskforge/telemetry": "workspace:*",

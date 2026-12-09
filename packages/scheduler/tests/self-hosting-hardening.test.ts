@@ -27,7 +27,6 @@ import {
   RoutingQualityGuard,
   AdaptiveRoutingProvider,
 } from '@taskforge/router';
-import { OperatorIntentParser } from '@taskforge/operator';
 import { TerminalViewport } from '@taskforge/conversation';
 import {
   getDefaultConfig,
@@ -87,14 +86,6 @@ describe('Self-Hosting Readiness Hardening Suite (Requirements 20 & 24.A-O)', ()
       '3. Enforce single authoritative run IDs across all events.',
     ].join('\n');
 
-    // Verify parser handles multiline input as a single submit_goal without splitting
-    const intent = OperatorIntentParser.parse(multilinePrompt);
-    expect(intent.type).toBe('submit_goal');
-    if (intent.type === 'submit_goal') {
-      expect(intent.goal).toBe(multilinePrompt);
-      expect(intent.goal.split('\n').length).toBe(4);
-    }
-
     // Verify TerminalViewport renders multiline buffer using symbol without blowing up rows
     let rendered = '';
     const mockStream = {
@@ -112,34 +103,7 @@ describe('Self-Hosting Readiness Hardening Suite (Requirements 20 & 24.A-O)', ()
   });
 
   // ──────────────────────────────────────────────────────────────────────────
-  // Test B: Plan feedback in AWAITING_PLAN_APPROVAL revises plan
-  // ──────────────────────────────────────────────────────────────────────────
-  it('B. Natural language plan feedback in AWAITING_PLAN_APPROVAL produces a revised plan', () => {
-    const feedbackText = 'Do not modify package.json and please split TASK-01 into smaller tasks';
-    const context = {
-      conversationState: 'AWAITING_PLAN_APPROVAL' as const,
-      hasActivePlan: true,
-      pendingInteractionsCount: 0,
-    };
-
-    const intent = OperatorIntentParser.parse(feedbackText, context);
-    expect(intent.type).toBe('revise_plan');
-    if (intent.type === 'revise_plan') {
-      expect(intent.revision.type).toBe('split_task');
-      expect(intent.revision.taskId).toBe('TASK-01');
-      expect(intent.revision.details).toBe(feedbackText);
-    }
-
-    const constraintFeedback = 'Must not change any environment files or database schemas';
-    const constraintIntent = OperatorIntentParser.parse(constraintFeedback, context);
-    expect(constraintIntent.type).toBe('revise_plan');
-    if (constraintIntent.type === 'revise_plan') {
-      expect(constraintIntent.revision.type).toBe('add_constraint');
-    }
-  });
-
-  // ──────────────────────────────────────────────────────────────────────────
-  // Test C: Semantic planner produces structured tasks with contracts and validates >= 4 tasks
+  // V2 uses AgentSession and update_plan rather than parsing plan feedback into intents.
   // ──────────────────────────────────────────────────────────────────────────
   it('C. Semantic planner validates structured tasks and rejects fewer than 4 tasks for complex goals', async () => {
     // 1. Rejects collapsed plan (< 4 tasks for cross-cutting goal)

@@ -167,8 +167,8 @@ TaskForge is designed to remove that coordination overhead while preserving expl
 TaskForge extends beyond the terminal while staying strictly local-first:
 
 - **Headless agent runtime (`AgentSession`):** embed the exact session, mode, approval, event, and cancellation lifecycle used by `tf` in custom apps or automation. See the [working example](docs/modern-agent-cli.md#embed-the-same-session-runtime).
-- **Programmatic TypeScript SDK (`TaskForgeClient`):** drive `AgenticShell`, project memory, blueprints, undo, and the local UI from TypeScript scripts (`@taskforge/conversation`).
-- **Local Web Cockpit (`127.0.0.1`):** run `tf ui` for live SSE status, visual diffs, Living Plan tracking, and memory management protected by Host/Origin checks and per-session action tokens.
+- **Programmatic TypeScript SDK (`TaskForgeClient`):** drive typed `AgentSession` turns, approvals, durable session forks, project memory and the local UI from TypeScript scripts (`@taskforge/conversation`).
+- **Local Web Cockpit (`127.0.0.1`):** run `tf ui` for live V2 session and plan state, tool history, run status, token usage and safe visual diffs protected by Host/Origin checks and per-launch action tokens.
 - **MCP Server for IDEs:** run `tf mcp serve` to expose TaskForge workspace status, memory, and execution tools over stdio JSON-RPC 2.0 to Cursor, VS Code, Claude Desktop, or Antigravity.
 
 See [docs/platform-integrations.md](docs/platform-integrations.md) for MCP configs, SDK snippets, and local Ollama setup.
@@ -513,7 +513,7 @@ Current emphasis:
 
 CI targets Node.js 22 and Node.js 24.
 
-The new foundation does not yet include a visual `AgentSession` application, OS sandboxing, per-edit rollback for V2 local tools, or live steering of an active turn. The existing Web Cockpit and legacy SDK/MCP remain separate surfaces. See [delivered capabilities and follow-up work](docs/modern-agent-cli.md#delivered-foundation-and-follow-up-work).
+The local Web Cockpit, MCP server and TypeScript SDK now use V2 `AgentSession` data and tools. OS-level sandboxing, per-edit rollback for local V2 writes and live steering of active turns are still outside this release. See [delivered capabilities and follow-up work](docs/modern-agent-cli.md#delivered-foundation-and-follow-up-work).
 
 ## Documentation
 

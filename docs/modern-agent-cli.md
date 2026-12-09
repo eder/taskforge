@@ -2,7 +2,7 @@
 
 The default `tf` command starts the V2 agent CLI. It uses a headless `AgentSession` runtime for conversation, modes, plans, approvals, cancellation, and persistence. The coordinator can use local tools or delegate work to TaskForge's existing multi-agent worktree engine.
 
-This guide describes the default V2 interactive and headless foundation. Phase 5 retired the legacy v1 `InteractiveShell` (`--legacy`), while standalone orchestration subcommands (`tf run`, `tf exec`, `tf plan`, `tf resume`, `tf apply`, `tf pr`), `TaskForgeClient` (backed by `AgenticShell`), the MCP server (`tf mcp serve`), and the Local Web Cockpit (`tf ui`) remain available.
+This guide describes the default V2 interactive and headless foundation. Phase 5 retired the legacy v1 `InteractiveShell` (`--legacy`), while standalone orchestration subcommands, the typed AgentSession SDK (`TaskForgeClient`), V2 MCP server (`tf mcp serve`), and V2 Local Web Cockpit (`tf ui`) remain available.
 
 ## Start in a project
 
@@ -218,9 +218,9 @@ The model proposes actions. The coordinator validates contracts, checks mode/app
 | Delivered here | Follow-up work, not implemented here |
 | --- | --- |
 | Plan/code policy, durable plans, named sessions, resume/fork, bounded context | Immutable event history and richer session navigation |
-| Headless `AgentSession` used by the default CLI | A visual application using `AgentSession` directly; direct `AgentSession` event binding for MCP/Web Cockpit |
+| Headless `AgentSession` used by CLI, SDK, MCP and local Web Cockpit | Richer interactive session navigation and live steering |
 | OpenAI coordinator streaming and full-response fallback providers | Streaming for all coordinator bridges and active-turn steering |
 | Safe project instruction/skill reads and explicit tool contracts | Broader skill/MCP client discovery and management |
 | Approvals, process cancellation, worktree orchestration | OS sandboxing and per-edit undo for V2 local tools |
 
-Use the [security policy](../SECURITY.md) to understand the current process and repository boundaries. The existing Web Cockpit (`tf ui`) remains a local dashboard.
+Use the [security policy](../SECURITY.md) to understand the current process and repository boundaries. The V2 Web Cockpit (`tf ui`) is a local dashboard for sessions, plans, runs and safe Git diffs.
