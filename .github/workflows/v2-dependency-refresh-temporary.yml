@@ -1,0 +1,30 @@
+name: Temporary V2 Dependency Refresh
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  lockfile-refresh:
+    if: github.head_ref == 'feat/v2-polish-streaming-undo-audit'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Resolve patched dependencies and print lockfile patch
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm audit --fix=update || true
+          pnpm audit --fix || true
+          pnpm install --lockfile-only
+          echo 'TASKFORGE_REFRESH_BEGIN'
+          git diff -- pnpm-lock.yaml pnpm-workspace.yaml package.json
+          echo 'TASKFORGE_REFRESH_END'
+          pnpm audit --audit-level=high || true
