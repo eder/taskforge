@@ -2,8 +2,8 @@
 
 > **Documento vivo de referência.** Consulte e atualize este documento a cada marco da evolução arquitetural para preservar decisões, estado atual, métricas e invariantes de segurança entre sessões.
 >
-> - **Última atualização:** 2026-12-01
-> - **Base analisada:** `main` (`f1e7573` + fix local de `not-a-repository` / `git init` conversacional)
+> - **Última atualização:** 2026-12-09
+> - **Base analisada:** `main` (consolidação 100% V2 concluída pós-PR #167)
 > - **Versão atual do pacote:** `1.0.0-rc.1`
 > - **Objetivo norteador:** Fazer o TaskForge operar com a fluidez conversacional de um agente moderno (como Antigravity / Claude Code / Codex), tendo como diferencial único a **orquestração multi-agente paralela** (Claude Code, Codex CLI, Antigravity, Ollama) com isolamento em git worktrees, verificação e review cruzado.
 
@@ -16,7 +16,7 @@ O TaskForge já resolveu a parte mais difícil de engenharia de sistemas: **exec
 Apesar disso, o uso diário quebra com frequência na **camada conversacional** (`packages/conversation`). O motivo não são bugs isolados — é **estrutural**:
 
 1. A camada de conversa foi construída como uma **máquina de estados + cascata de regexes + classificador de enum fechado**, em vez de um **loop agêntico (LLM Coordinator + Tool Calling)**.
-2. [`packages/conversation/src/interactive-shell.ts`](../packages/conversation/src/interactive-shell.ts) cresceu para **6.316 linhas** gerenciando **11 estados modais paralelos**.
+2. `packages/conversation/src/interactive-shell.ts` *(removido na Fase 5)* havia crescido para **6.316 linhas** gerenciando **11 estados modais paralelos**.
 3. Cada novo comportamento natural pedido pelo usuário (ex.: `edit_pr`, `git init`, follow-ups em PT/EN, exceções de roteamento) exige um novo `if/else`, novo regex ou nova entrada de enum — gerando regressões recorrentes entre os estados modais.
 4. Operações **read-only multi-agente** (ex.: ler especificações com 4 agentes em paralelo) estão acopladas à exigência de repositório Git + commit inicial, mesmo sem modificar arquivos.
 
@@ -216,11 +216,30 @@ flowchart TD
 | **Fase 2** | **Tools Locais + Multi-Agente Read-Only sem Git**: `list_dir`, `read_file`, `search_files`, `write_file`, `run_shell`, `git_inspect`, `list_agents`, `dispatch_readonly_agents` | Cenário real do `interviewer` (ler 4 specs em paralelo com Antigravity + Codex sem repo Git; rodar `git init` sob confirmação com guarda anti-pasta-pai) verificado de ponta a ponta | **CONCLUÍDA** |
 | **Fase 3** | **Integração do Motor Worktree + Delivery como Tools**: `dispatch_worktree_tasks`, `list_runs`, `inspect_run`, `deliver_work` (`diff`, `apply`, `open_pr`, `edit_pr`, `inspect_pr`, `commit`, `discard`, `undo`) | Execução real em worktree isolado + `list_runs` + `inspect_run` + `deliver_work` (`diff`, `apply`) + `/undo` verificados de ponta a ponta | **CONCLUÍDA** |
 | **Fase 4** | **Cutover Direto da REPL Padrão (`tf`)**: `AgenticShell` (`packages/conversation/src/v2/agentic-shell.ts`, 624 linhas) assumindo o comando padrão `tf` em `apps/cli/src/cli.ts` (com `--legacy` temporário de contingência) | `tf` inicia direto na v2; smoke test real do binário compilado, build, typecheck, lint e suíte completa verdes | **CONCLUÍDA** |
-| **Fase 5** | **Poda do Legado & Desacoplamento Final**: remover `interactive-shell.ts` (6.3k linhas) e módulos v1 obsoletos (`voice`, `daemon`, `debate-council`, `direct-agent-*`, `shell-formatters`, etc.); migrar `TaskForgeClient` / `tf ui` / MCP / `tf health` para o kernel v2 | Redução drástica de código em `packages/conversation`, suíte completa verde, docs atualizados | **CONCLUÍDA** |
+| **Fase 5** | **Poda do Legado & Desacoplamento Inicial**: remover `interactive-shell.ts` (6.3k linhas) e módulos v1 obsoletos (`voice`, `daemon`, `debate-council`, `direct-agent-*`, `shell-formatters`, etc.); migrar `TaskForgeClient` / `tf ui` / `tf health` para a shell v2 | Redução drástica de código em `packages/conversation`, suíte completa verde, docs atualizados | **CONCLUÍDA** |
+| **Fase 6** | **Consolidação 100% V2 (`AgentSession` + Code Graph + Work Memory + Poda Final)**: runtime headless `AgentSession` + `SessionStore` + modos `plan`/`code`; `code_graph_query` + `Work Memory` endurecido; migração integral de SDK/MCP/Web Cockpit para `AgentSession`; remoção definitiva de `@taskforge/operator` e resíduos v1; streaming Gemini/Ollama + `/undo local` | Zero módulos conversacionais v1 restantes, todas as superfícies sobre `AgentSession`, suíte completa verde | **CONCLUÍDA** |
 
 ---
 
 ## 7. Diário de Evolução (Estado Atual)
+
+### 2026-12-09 — Fase 6 concluída: Consolidação 100% V2 sobre `AgentSession`, Code Graph, Work Memory & Streaming Multi-Provider (PRs #160–#167)
+- **Runtime headless unificado (`AgentSession` + `SessionStore`) e modos `plan` / `code` (PRs #160, #161):**
+  - `AgentSession` (`packages/conversation/src/v2/agent-session.ts`) assume ciclo de vida, modos `plan`/`code` impostos na fronteira de tools (`PolicyGate`), planos duráveis (`update_plan`), aprovações, cancelamento e eventos tipados.
+  - `SessionStore` (`packages/conversation/src/v2/session-store.ts`) persiste snapshots versionados em `.taskforge/sessions/` com lock exclusivo curto, revisão monotônica, claim de processo/host vivo e reconciliação sem replay de tools interrompidas (`/sessions`, `/new`, `/resume`, `/fork`, `tf --resume`, `tf --plan`).
+  - `GitService.ensureLocalExclude()` endurecido com `--no-pager -c core.fsmonitor=false` para nunca acionar hooks configurados pelo repositório durante inspeções read-only.
+- **Code Graph nativo em SQLite + Work Memory endurecido (PR #162, spec em `docs/spec-v2-code-graph-and-work-memory.md`):**
+  - `RepositoryIndexer` enriquecido com resolução de reexports/barrels (`export * from`, `export { ... } from`), arestas tipadas (`import` vs. `reexport`), impacto reverso transitivo (`affectedFiles`), menor caminho (`findDependencyPath`), descoberta de arquivos não rastreados e `suggestDisjointScopes`.
+  - Tool V2 `code_graph_query` (`search | file | affected | path`) com orçamento estrito de 2.400 caracteres e coexistência passiva com artefatos locais do Graphify.
+  - Work Memory (`.taskforge/memory.md`) exposto via `read_project_memory`, `record_project_memory` (bloqueado em `plan`, `confirm` em `code`) e `/memory` (`list | add | remove | clear`), com escrita atômica sob lock, sanitização anti-prompt-injection e tetos rígidos (280 chars/item, 50 itens, 16 KiB em disco, 1.600 chars no prompt).
+- **Migração integral de SDK, MCP e Web Cockpit + Poda Final do Legado V1 (PRs #163, #164, #167):**
+  - `TaskForgeClient` (`sdk.ts`), `TaskForgeMcpServer` (`mcp-server.ts` com 7 tools V2: `taskforge_status`, `taskforge_sessions`, `taskforge_plan`, `taskforge_code_graph`, `taskforge_memory`, `taskforge_runs`, `taskforge_ask`) e `LocalWebCockpitServer` (`local-web-cockpit.ts` com push SSE imediato via `session.subscribe`) migrados diretamente para `AgentSession`.
+  - Removidos definitivamente o pacote `packages/operator` (`@taskforge/operator`), `living-plan.ts`, `direct-telemetry.ts`, `specialty-router.ts`, `multi-repo.ts` e os guias legados `docs/direct-mode-and-workflows.md` e `docs/living-plan-and-waves.md`.
+- **Streaming incremental Multi-Provider + Undo Local de `write_file` + Hardening (PRs #165, #166, #167):**
+  - `GeminiCoordinatorClient` (SSE `streamGenerateContent?alt=sse` preservando `thoughtSignature`) e `OllamaCoordinatorClient` (NDJSON `/api/chat`) agora fazem streaming incremental de texto ao lado do OpenAI.
+  - Checkpoints locais hash-guarded em `.taskforge/local-edits/` para `write_file` preservando permissões POSIX do arquivo e integrados ao `/undo` (`/undo local` e `/undo run`).
+  - Upgrade para Zod 4 e atualização de overrides de segurança no `pnpm-lock.yaml`.
+- **Verificação:** `pnpm build`, `pnpm typecheck`, `pnpm lint` (`--max-warnings 0`), `pnpm test` (`156/156` arquivos, `1.178 passed | 3 skipped`) e `tf selftest --fake --yes` todos verdes.
 
 ### 2026-12-02 — Fase 5 concluída: Poda do Legado & Desacoplamento Final (~25k linhas removidas)
 - **Poda definitiva da shell v1 e módulos descontinuados (22 arquivos-fonte em `packages/conversation/src/`):**

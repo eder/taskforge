@@ -338,7 +338,7 @@ tf health
 tf clean
 ```
 
-See [docs/usage.md](docs/usage.md#headless-and-automation) for the operational differences between interactive and headless execution.
+See [docs/usage.md](docs/usage.md#7-headless-integration-surfaces) for the operational differences between interactive sessions, standalone runs, and headless integration surfaces.
 
 ## Configuration
 
@@ -400,15 +400,6 @@ verification:
   typecheck: true
   review: true
   maxReworkCycles: 2
-
-hooks:
-  afterDirectEdit: "pnpm prettier --write $(git diff --name-only)"
-  onRunComplete: "echo 'Run finished'"
-  timeoutSeconds: 30
-
-notifications:
-  enabled: true
-  sound: false
 ```
 
 ### Optional OpenAI router
@@ -519,8 +510,9 @@ The local Web Cockpit, MCP server and TypeScript SDK now use V2 `AgentSession` d
 
 - [Modern agent CLI](docs/modern-agent-cli.md) — default `tf`, plan/code modes, durable sessions, provider capabilities, skills, and headless `AgentSession`
 - [Platform Integrations](docs/platform-integrations.md) — `tf ui` Local Web Cockpit, `tf mcp serve` (Cursor / VS Code / Claude Desktop), `TaskForgeClient` TypeScript SDK, local Ollama
-- [Standalone orchestration usage guide](docs/usage.md) — standalone CLI orchestration commands from setup to PR delivery
-- [V2 architecture diagnosis & roadmap](docs/architecture-v2-diagnosis.md) — ADRs and phases 1–5 migration onto the V2 kernel
+- [V2 usage guide](docs/usage.md) — interactive V2 workflow, Code Graph, Work Memory, verification, and standalone CLI orchestration commands
+- [V2 architecture diagnosis & roadmap](docs/architecture-v2-diagnosis.md) — ADRs and Phases 0–6 migration onto the 100% V2 kernel
+- [Code Graph & Work Memory specification](docs/spec-v2-code-graph-and-work-memory.md) — deterministic SQLite code graph and bounded `.taskforge/memory.md` contract
 - [Pilot checklist (validate with real agents)](docs/pilot.md)
 - [Release criteria for 1.0](docs/release-criteria-1.0.md)
 - [Architecture phases 0–5](docs/architecture-phases-0-5.md)

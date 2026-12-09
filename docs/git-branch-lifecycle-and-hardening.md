@@ -4,6 +4,9 @@
 **Version:** v1.0.0-rc.1  
 **Target Audience:** Developers, Platform Engineers, and Multi-Agent Systems Architects  
 
+> [!NOTE]
+> **V2 CLI Note:** The worktree lifecycle, `DeliveryService`, `GitWorkflowStrategy`, and standalone CLI commands (`tf runs`, `tf apply`, `tf pr create`, `tf undo`, `tf cleanup`) work identically in V2. Inside the V2 interactive CLI (`tf`), delivery actions (`diff`, `apply`, `open_pr`, `discard`, `undo`) are invoked conversationally through the coordinator's `deliver_work` tool (plus `/runs` and `/undo`), replacing the earlier V1 `/apply`, `/diff`, `/pr`, and `/discard` slash shortcuts shown in historical examples below.
+
 ---
 
 ## 1. Executive Summary & The Problem Statement
@@ -76,7 +79,7 @@ taskforge/run-<runId>    (e.g., taskforge/run-1789831200000)
 Each verified task commit is cherry-picked onto this integration branch in deterministic dependency order.
 
 ### Step 5: The Delivery Gate
-At the end of a successful run, TaskForge does **not** just print a `git merge` command and leave you to run it. It resolves the target branch (see [§3.5 Git Workflow Policy](#35-git-workflow-policy)), marks the run `ready_to_apply`, and shows a delivery gate instead of a status line:
+At the end of a successful run, TaskForge does **not** just print a `git merge` command and leave you to run it. It resolves the target branch (see [§3.5 Git Workflow Policy](#35-git-workflow-policy-which-branch-does-apply-target)), marks the run `ready_to_apply`, and shows a delivery gate instead of a status line:
 ```text
 ✔ Task completed successfully
 

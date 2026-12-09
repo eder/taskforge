@@ -1,5 +1,8 @@
 # TaskForge: Architecture & Verification Guide (Phases 6–13)
 
+> [!NOTE]
+> **Historical Milestone Specification (Phases 6–13).** Orchestration engine components (`HeuristicPlanner`, `NegotiationManager`, `AgentSelector`, `CommunicationBus`, `DeterministicScheduler`) remain active, while the V1 `InteractiveShell` and `@taskforge/operator` (`OperatorAgent`) described here were superseded by the V2 `AgentSession` and `CoordinatorAgent` architecture. See [Modern agent CLI](modern-agent-cli.md) and [V2 Architecture Diagnosis](architecture-v2-diagnosis.md).
+
 **Milestone 2: Conversational REPL, Operator Agent, Dynamic Planning, Negotiation, Routing, and Collaborative Multi-Agent Execution**
 
 ---

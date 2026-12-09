@@ -12,10 +12,14 @@ All workspace packages are released in lockstep under a single version.
   - Explicit plan/code modes (`tf --plan`, `/plan`, `/code`, `/mode`) enforced at the tool boundary. Plan mode allows inspection and session plan updates while blocking workspace mutations, including when automatic approval is enabled.
   - Durable named sessions with `/sessions`, `/new`, `/resume`, `/fork`, `tf --resume`, and structured plans maintained by `update_plan`. Forks copy conversation context and plans while sharing the working directory.
   - Versioned bounded snapshots containing the current message/tool history, plan, usage, and run references; atomic revision-checked saves and process ownership claims prevent conflicting same-session execution. Interrupted calls are reconciled without replay, and approval grants are never restored.
-  - Exported headless `AgentSession`, shared by the default CLI, with structured events, approvals, cancellation, session switching, and compaction. `TaskForgeClient` runs on `AgenticShell`, and the MCP server retains its stdio interface.
+  - Exported headless `AgentSession`, shared across the default `tf` CLI, `TaskForgeClient` TypeScript SDK, `TaskForgeMcpServer` (`tf mcp serve`), and `LocalWebCockpitServer` (`tf ui`), with structured events, approvals, cancellation, session switching, and compaction.
+  - Native SQLite repository dependency graph via `code_graph_query` (`search`, `file`, `affected`, `path`) with barrel reexport tracking, companion test discovery, bounded 2,400-char responses, suggested non-overlapping worktree scopes, and passive coexistence with local Graphify artifacts.
+  - Hardened durable Work Memory in `.taskforge/memory.md` (`read_project_memory`, confirm-gated `record_project_memory`, and `/memory` CLI management in code mode) with atomic lock-protected writes, strict size caps (280 chars/entry, 50 entries, 16 KiB file, 1,600-char prompt budget), and prompt-injection sanitization.
+  - Hash-guarded local `write_file` checkpoints under `.taskforge/local-edits/` preserving file permissions, integrated with `/undo` (`/undo local` and `/undo run`).
+  - V2 MCP server (`tf mcp serve`) exposing 7 `AgentSession`-backed tools (`taskforge_status`, `taskforge_sessions`, `taskforge_plan`, `taskforge_code_graph`, `taskforge_memory`, `taskforge_runs`, and read-only-by-default `taskforge_ask`) plus `taskforge://session` and `taskforge://memory` resources.
   - Bounded root project instructions and on-demand skill metadata/content through `list_project_skills` and `load_project_skill`, reusing the existing project skill formats without executing their contents on load.
-  - Incremental OpenAI coordinator text rendering; Gemini, Ollama, and CLI coordinator bridges continue to return complete responses.
-  - [Modern agent CLI guide](docs/modern-agent-cli.md) covering provider selection, modes, session recovery, practical limits, and an authenticated-CLI headless example.
+  - Incremental coordinator text streaming across OpenAI (SSE), Gemini (SSE), and Ollama (NDJSON); CLI coordinator bridges continue to return complete responses.
+  - [Modern agent CLI guide](docs/modern-agent-cli.md) and [Code Graph & Work Memory specification](docs/spec-v2-code-graph-and-work-memory.md) covering provider selection, modes, session recovery, local graph/memory guarantees, and an authenticated-CLI headless example.
 - **Earlier v1 Direct Mode & Wave A–M history (interactive v1 shell subsequently pruned in Phase 5):**
   - Earlier pre-cutover waves introduced Direct Mode auto-dispatch, pipelines, councils, Living Plans, Web Cockpit, MCP, SDK, and Ollama adapters; Phase 5 subsequently retired the legacy v1 `InteractiveShell` (`--legacy`, `tf daemon`, `tf schedule`, `/voice`) after migrating `tf`, `TaskForgeClient`, `tf health`, and `LocalWebCockpitServer` onto the V2 `AgenticShell` kernel.
   - SQLite-persisted direct sessions (`DirectSessionRepository`), live streaming output (`stream-event-parser`), interactive `#file` autocomplete (`file-mention-completer`), and live prompt target badge (`auto ▸`, `@codex ▸`).
@@ -54,7 +58,7 @@ All workspace packages are released in lockstep under a single version.
   - First-class local open-weight model adapter (`OllamaAdapter`, `@ollama`, `OLLAMA_HOST`, `TASKFORGE_OLLAMA_MODEL`).
   - Local-first voice prompt capture (`/voice [seconds]` via `sox` + `whisper`/`whisper-cli` or `TASKFORGE_VOICE_CMD`).
   - Multi-repository workspace coordination (`/multirepo init|status|branch`, `.taskforge/workspace.json`).
-- **Documentation Guides:** Added dedicated guides for [Direct Mode, Pipelines & Debate Council](docs/direct-mode-and-workflows.md), [Living Plan & Wave Execution](docs/living-plan-and-waves.md), and [Platform Integrations](docs/platform-integrations.md).
+- **Documentation Guides:** Added [Platform Integrations](docs/platform-integrations.md) (earlier pre-V2 guides `docs/direct-mode-and-workflows.md` and `docs/living-plan-and-waves.md` were retired during Phase 6 V2 consolidation in favor of [Modern agent CLI](docs/modern-agent-cli.md) and [V2 Usage Guide](docs/usage.md)).
 - **Conversational Smart Delivery (`smart-delivery.ts`):**
   - Detects embedded delivery instructions inside task prompts (PT & EN, e.g. `"corrige X e já abre uma PR"`, `"fix Y and commit"`) and automatically prepares the matching 1-Enter confirmation panel when the edit succeeds.
   - Completed orchestrated runs now present a context-aware post-success delivery prompt (recommending PR on `github-flow`, apply on feature/trunk branches, or diff first whenever automated checks did not run) accepting natural replies (`Enter`/`sim`, `aplica`, `abre pr`, `diff`, `descarta`) while keeping `/apply` and `/pr` as explicit power shortcuts.
@@ -65,7 +69,8 @@ All workspace packages are released in lockstep under a single version.
   - Added local Ollama solution arbitration in `@a @b --edit` (`judgeCompetitiveCandidates` comparing candidate diffs after deterministic checks pass, with reasoning and optional `mix` suggestions), `@all` consensus synthesis, and `/council` verdicts.
 
 ### Changed
-- Prune the legacy v1 `InteractiveShell` (`--legacy`, `tf daemon`, `tf schedule`, `/voice`, and v1-only direct-mode modules) in Phase 5, consolidating `tf`, `tf health`, `/dash`, `TaskForgeClient`, and `LocalWebCockpitServer` onto the V2 `AgenticShell` and `AgentSession` runtime.
+- Consolidate the entire codebase onto the V2 `AgentSession` architecture (Phases 5 & 6): retire `@taskforge/operator`, the legacy v1 `InteractiveShell` (`--legacy`, `tf daemon`, `tf schedule`, `/voice`, `/council`, `/blueprint`, `/multirepo`), and remaining v1 direct-mode/telemetry/living-plan modules, unifying `tf`, `tf health`, `/dash`, `TaskForgeClient`, `TaskForgeMcpServer`, and `LocalWebCockpitServer` on `AgentSession`.
+- Upgrade workspace dependencies to Zod 4 and refresh security overrides across the pnpm lockfile.
 - Treat V2 session persistence as bounded current context, rather than a full append-only audit log. Session switches clear grants and automatic approval; resumption never queues previously proposed effects.
 
 ### Fixed
