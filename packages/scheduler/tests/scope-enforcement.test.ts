@@ -206,7 +206,7 @@ describe.concurrent('allowedScope enforcement', () => {
       const target = path.join(sandbox.root, file);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, 'transcript evidence\n');
-      const head = await git.stageAndCommit('test: Unicode path with newline and spaces');
+      const head = await git.stageAndCommit('test: Unicode path with newline and spaces', sandbox.root);
       expect(await git.getDiffChangedPaths(base, head)).toEqual([file]);
       expect(filesOutsideScope([file], await git.getDiffChangedPaths(base, head))).toEqual([]);
       expect(filesOutsideScope(['knowledge/other/**'], await git.getDiffChangedPaths(base, head))).toEqual([file]);
