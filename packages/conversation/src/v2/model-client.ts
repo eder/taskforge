@@ -695,7 +695,7 @@ async function readOllamaNdjson(response: Response, onTextDelta: (delta: string)
   if (!reader) throw new Error('Ollama streaming response has no readable body.');
   const decoder = new TextDecoder();
   let buffer = '', content = '';
-  let usage: Pick<OllamaChatPayload, 'prompt_eval_count' | 'eval_count'> = {};
+  const usage: Pick<OllamaChatPayload, 'prompt_eval_count' | 'eval_count'> = {};
   const toolCalls: NonNullable<NonNullable<OllamaChatPayload['message']>['tool_calls']> = [];
   let totalBytes = 0;
   const consume = (line: string) => {
